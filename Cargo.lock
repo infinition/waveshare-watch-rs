@@ -21,15 +21,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 
 [[package]]
-name = "axp2101-embedded"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e453fe35468bafa7ead27c20c43dbcc71990b5c242c48d276d9d61bf019ea193"
-dependencies = [
- "embedded-hal 1.0.0",
-]
-
-[[package]]
 name = "az"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1704,9 +1695,8 @@ checksum = "6a02e4885ed3bc0f2de90ea6dd45ebcbb66dacffe03547fadbb0eeae2770887d"
 
 [[package]]
 name = "waveshare-watch-rs"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
- "axp2101-embedded",
  "embassy-executor",
  "embassy-futures",
  "embassy-net",

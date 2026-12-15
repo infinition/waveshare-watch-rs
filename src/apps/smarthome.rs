@@ -1,16 +1,14 @@
-// Smart Home / API controller
-// Configurable buttons that send HTTP requests when tapped
-// Perfect for Home Assistant, domotics, custom APIs
+// Smart Home / HTTP API controller
+// Direct hit-testing on tapped button + dirty-driven rendering + HTTP GET/POST dispatch.
 
+use embedded_graphics::geometry::Point as EgPoint;
+use embedded_graphics::mono_font::ascii::{FONT_8X13, FONT_10X20};
+use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::{PrimitiveStyle, Rectangle, RoundedRectangle};
-use embedded_graphics::mono_font::ascii::FONT_10X20;
-use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::text::{Alignment, Text};
-use embedded_graphics::geometry::Point as EgPoint;
 
-use crate::apps::{App, AppInput, AppResult};
 use crate::peripherals::touch::SwipeDirection;
 
 const W: i32 = 410;
@@ -18,15 +16,16 @@ const H: i32 = 502;
 const BTN_H: i32 = 55;
 const BTN_GAP: i32 = 6;
 const BTN_MARGIN: i32 = 15;
+const LIST_Y: i32 = 55;
 const MAX_BUTTONS: usize = 8;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {
     Get,
     Post,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ButtonState {
     Idle,
     Sending,
@@ -48,11 +47,14 @@ pub struct ApiButton {
 impl ApiButton {
     pub const fn empty() -> Self {
         Self {
-            name: [0; 16], name_len: 0,
-            url: [0; 96], url_len: 0,
+            name: [0; 16],
+            name_len: 0,
+            url: [0; 96],
+            url_len: 0,
             method: HttpMethod::Get,
             state: ButtonState::Idle,
-            last_response: [0; 32], response_len: 0,
+            last_response: [0; 32],
+            response_len: 0,
         }
     }
 
@@ -92,21 +94,29 @@ pub struct SmartHomeApp {
     buttons: [ApiButton; MAX_BUTTONS],
     count: usize,
     scroll_offset: i32,
-    selected: Option<usize>, // button being tapped
+    selected: Option<usize>,
+    dirty: bool,
 }
 
 impl SmartHomeApp {
     pub fn new() -> Self {
-        // Default buttons - user can customize these
         let mut app = Self {
-            buttons: [ApiButton::empty(), ApiButton::empty(), ApiButton::empty(), ApiButton::empty(),
-                      ApiButton::empty(), ApiButton::empty(), ApiButton::empty(), ApiButton::empty()],
+            buttons: [
+                ApiButton::empty(),
+                ApiButton::empty(),
+                ApiButton::empty(),
+                ApiButton::empty(),
+                ApiButton::empty(),
+                ApiButton::empty(),
+                ApiButton::empty(),
+                ApiButton::empty(),
+            ],
             count: 0,
             scroll_offset: 0,
             selected: None,
+            dirty: true,
         };
 
-        // Pre-configured example buttons
         app.add_button("Salon Light", "http://192.168.1.10/api/toggle/1", HttpMethod::Get);
         app.add_button("Chambre", "http://192.168.1.10/api/toggle/2", HttpMethod::Get);
         app.add_button("Porte", "http://192.168.1.10/api/door/lock", HttpMethod::Post);
@@ -117,116 +127,141 @@ impl SmartHomeApp {
         app
     }
 
-    pub fn add_button(&mut self, name: &str, url: &str, method: HttpMethod) {
-        if self.count < MAX_BUTTONS {
-            self.buttons[self.count] = ApiButton::new(name, url, method);
-            self.count += 1;
-        }
-    }
-
-    /// Call this with the HTTP response after sending a request
-    pub fn set_response(&mut self, idx: usize, response: &str, success: bool) {
-        if idx < self.count {
-            self.buttons[idx].state = if success { ButtonState::Success } else { ButtonState::Error };
-            let bytes = response.as_bytes();
-            let len = bytes.len().min(32);
-            self.buttons[idx].last_response[..len].copy_from_slice(&bytes[..len]);
-            self.buttons[idx].response_len = len;
-        }
-    }
-
-    /// Get the button that was tapped (if any) - returns (index, url)
-    pub fn get_pending_request(&mut self) -> Option<(usize, &str)> {
-        if let Some(idx) = self.selected.take() {
-            if idx < self.count {
-                self.buttons[idx].state = ButtonState::Sending;
-                let url = core::str::from_utf8(&self.buttons[idx].url[..self.buttons[idx].url_len]).unwrap_or("");
-                return Some((idx, url));
-            }
-        }
-        None
-    }
-}
-
-impl App for SmartHomeApp {
-    fn name(&self) -> &str { "Smart Home" }
-
-    fn setup(&mut self) {
+    pub fn setup(&mut self) {
         self.scroll_offset = 0;
         self.selected = None;
         for btn in &mut self.buttons[..self.count] {
             btn.state = ButtonState::Idle;
             btn.response_len = 0;
         }
+        self.dirty = true;
     }
 
-    fn update(&mut self, input: &AppInput) -> AppResult {
-        // Scroll
-        match input.swipe {
+    pub fn take_dirty(&mut self) -> bool {
+        let d = self.dirty;
+        self.dirty = false;
+        d
+    }
+
+    pub fn add_button(&mut self, name: &str, url: &str, method: HttpMethod) {
+        if self.count < MAX_BUTTONS {
+            self.buttons[self.count] = ApiButton::new(name, url, method);
+            self.count += 1;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_response(&mut self, idx: usize, response: &str, success: bool) {
+        if idx < self.count {
+            self.buttons[idx].state = if success {
+                ButtonState::Success
+            } else {
+                ButtonState::Error
+            };
+            let bytes = response.as_bytes();
+            let len = bytes.len().min(32);
+            self.buttons[idx].last_response[..len].copy_from_slice(&bytes[..len]);
+            self.buttons[idx].response_len = len;
+            self.dirty = true;
+        }
+    }
+
+    pub fn handle_input(&mut self, swipe: Option<SwipeDirection>, tap: bool, tap_y: u16) {
+        match swipe {
             Some(SwipeDirection::Up) => {
-                let max = ((self.count as i32) * (BTN_H + BTN_GAP) - 350).max(0);
-                self.scroll_offset = (self.scroll_offset + 80).min(max);
+                let max = ((self.count as i32) * (BTN_H + BTN_GAP) - 380).max(0);
+                let next = (self.scroll_offset + 80).min(max);
+                if next != self.scroll_offset {
+                    self.scroll_offset = next;
+                    self.dirty = true;
+                }
             }
             Some(SwipeDirection::Down) => {
-                self.scroll_offset = (self.scroll_offset - 80).max(0);
+                let next = (self.scroll_offset - 80).max(0);
+                if next != self.scroll_offset {
+                    self.scroll_offset = next;
+                    self.dirty = true;
+                }
             }
             _ => {}
         }
 
-        // Tap detection
-        if input.tap {
-            // Find which button was tapped (use approximate Y from touch)
-            // We'll need the touch Y coordinate passed via the AppInput
-            // For now, cycle through buttons on each tap
-            if self.count > 0 {
-                let next = self.selected.map(|i| (i + 1) % self.count).unwrap_or(0);
-                self.selected = Some(next);
+        if tap {
+            let y = tap_y as i32 + self.scroll_offset;
+            for i in 0..self.count {
+                let item_y = LIST_Y + i as i32 * (BTN_H + BTN_GAP);
+                if y >= item_y && y < item_y + BTN_H {
+                    self.selected = Some(i);
+                    self.dirty = true;
+                    break;
+                }
             }
         }
-
-        AppResult::Continue
     }
 
-    fn render<D: DrawTarget<Color = Rgb565>>(&self, d: &mut D) {
+    /// Take pending HTTP request if a button was tapped.
+    pub fn take_pending_request(&mut self) -> Option<(usize, alloc::string::String, HttpMethod)> {
+        let idx = self.selected.take()?;
+        if idx >= self.count {
+            return None;
+        }
+        self.buttons[idx].state = ButtonState::Sending;
+        self.buttons[idx].response_len = 0;
+        self.dirty = true;
+        let url = core::str::from_utf8(&self.buttons[idx].url[..self.buttons[idx].url_len])
+            .unwrap_or("");
+        Some((idx, alloc::string::String::from(url), self.buttons[idx].method))
+    }
+
+    pub fn render<D: DrawTarget<Color = Rgb565>>(&self, d: &mut D) {
         let _ = Rectangle::new(EgPoint::zero(), Size::new(W as u32, H as u32))
-            .into_styled(PrimitiveStyle::with_fill(Rgb565::BLACK)).draw(d);
+            .into_styled(PrimitiveStyle::with_fill(Rgb565::BLACK))
+            .draw(d);
 
         let title = MonoTextStyle::new(&FONT_10X20, Rgb565::CYAN);
         let white = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
-        let dim = MonoTextStyle::new(&FONT_10X20, Rgb565::CSS_GRAY);
+        let dim = MonoTextStyle::new(&FONT_8X13, Rgb565::CSS_GRAY);
 
-        let _ = Text::with_alignment("SMART HOME", EgPoint::new(W / 2, 35), title, Alignment::Center).draw(d);
+        let _ = Text::with_alignment("SMART HOME", EgPoint::new(W / 2, 35), title, Alignment::Center)
+            .draw(d);
 
         for i in 0..self.count {
-            let y = 55 + i as i32 * (BTN_H + BTN_GAP) - self.scroll_offset;
-            if y + BTN_H < 0 || y > H { continue; }
+            let y = LIST_Y + i as i32 * (BTN_H + BTN_GAP) - self.scroll_offset;
+            if y + BTN_H < 0 || y > H {
+                continue;
+            }
 
             let btn = &self.buttons[i];
-
-            // Background color based on state
             let bg = match btn.state {
-                ButtonState::Idle => Rgb565::new(3, 6, 3),
-                ButtonState::Sending => Rgb565::new(8, 16, 0),
-                ButtonState::Success => Rgb565::new(2, 15, 2),
-                ButtonState::Error => Rgb565::new(15, 3, 3),
+                ButtonState::Idle => Rgb565::new(3, 6, 4),
+                ButtonState::Sending => Rgb565::new(10, 18, 0),
+                ButtonState::Success => Rgb565::new(2, 16, 4),
+                ButtonState::Error => Rgb565::new(16, 3, 3),
             };
 
             let _ = RoundedRectangle::with_equal_corners(
-                Rectangle::new(EgPoint::new(BTN_MARGIN, y), Size::new((W - 2 * BTN_MARGIN) as u32, BTN_H as u32)),
+                Rectangle::new(
+                    EgPoint::new(BTN_MARGIN, y),
+                    Size::new((W - 2 * BTN_MARGIN) as u32, BTN_H as u32),
+                ),
                 Size::new(10, 10),
-            ).into_styled(PrimitiveStyle::with_fill(bg)).draw(d);
+            )
+            .into_styled(PrimitiveStyle::with_fill(bg))
+            .draw(d);
 
-            // Method indicator
             let method_str = match btn.method {
                 HttpMethod::Get => "GET",
                 HttpMethod::Post => "POST",
             };
-            let _ = Text::new(method_str, EgPoint::new(BTN_MARGIN + 10, y + 22), dim).draw(d);
+            let _ = Text::new(method_str, EgPoint::new(BTN_MARGIN + 12, y + 32), dim).draw(d);
+            let _ = Text::with_alignment(
+                btn.name_str(),
+                EgPoint::new(W / 2, y + 35),
+                white,
+                Alignment::Center,
+            )
+            .draw(d);
 
-            // Button name
-            let _ = Text::with_alignment(btn.name_str(), EgPoint::new(W / 2, y + 22), white, Alignment::Center).draw(d);
-
-            // Response/status
             let resp = btn.response_str();
             if !resp.is_empty() {
                 let resp_color = match btn.state {
@@ -234,12 +269,22 @@ impl App for SmartHomeApp {
                     ButtonState::Error => Rgb565::RED,
                     _ => Rgb565::YELLOW,
                 };
-                let _ = Text::with_alignment(resp, EgPoint::new(W - BTN_MARGIN - 10, y + 22),
-                    MonoTextStyle::new(&FONT_10X20, resp_color), Alignment::Right).draw(d);
+                let _ = Text::with_alignment(
+                    resp,
+                    EgPoint::new(W - BTN_MARGIN - 12, y + 33),
+                    MonoTextStyle::new(&FONT_8X13, resp_color),
+                    Alignment::Right,
+                )
+                .draw(d);
             }
         }
 
-        // Footer
-        let _ = Text::with_alignment("TAP to send request", EgPoint::new(W / 2, H - 20), dim, Alignment::Center).draw(d);
+        let _ = Text::with_alignment(
+            "Tap button to send HTTP request",
+            EgPoint::new(W / 2, H - 16),
+            dim,
+            Alignment::Center,
+        )
+        .draw(d);
     }
 }

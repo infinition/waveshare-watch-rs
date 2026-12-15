@@ -1,5 +1,6 @@
 // Board pin definitions for Waveshare ESP32-S3-Touch-AMOLED-2.06
 // Reference: pin_config.h from Waveshare Arduino examples
+#![allow(dead_code)]
 
 // === QSPI Display (CO5300) ===
 pub const LCD_SDIO0: u8 = 4;

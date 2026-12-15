@@ -1,50 +1,80 @@
-// MP3 Player - reads MP3 files from SD card /mp3/ folder
-// Decodes with nanomp3, streams to I2S DMA via ES8311
+// MP3 Player UI & controller for SD card playback via nanomp3 + ES8311 + I2S DMA
 
+use embedded_graphics::geometry::Point as EgPoint;
+use embedded_graphics::mono_font::ascii::{FONT_8X13, FONT_10X20};
+use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
-use embedded_graphics::primitives::{PrimitiveStyle, Rectangle, RoundedRectangle, Circle};
-use embedded_graphics::mono_font::ascii::FONT_10X20;
-use embedded_graphics::mono_font::MonoTextStyle;
+use embedded_graphics::primitives::{Circle, PrimitiveStyle, Rectangle, RoundedRectangle};
 use embedded_graphics::text::{Alignment, Text};
-use embedded_graphics::geometry::Point as EgPoint;
 
-use crate::apps::{App, AppInput, AppResult};
 use crate::peripherals::touch::SwipeDirection;
 
 const W: i32 = 410;
 const H: i32 = 502;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PlayerState {
     Stopped,
     Playing,
     Paused,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mp3Action {
+    None,
+    TogglePlayPause,
+    NextTrack,
+    PrevTrack,
+    VolumeChanged(u8),
+}
+
 pub struct Mp3Player {
-    state: PlayerState,
-    track_index: usize,
-    track_count: usize,
+    pub state: PlayerState,
+    pub track_index: usize,
+    pub track_count: usize,
     track_name: [u8; 32],
     track_name_len: usize,
-    progress: u8, // 0-100
+    pub progress: u8,     // 0..=100
+    pub volume_pct: u8,   // 0..=100
+    pub sample_rate: u32, // Hz
+    pub bitrate_kbps: u32,
+    pub sd_status: &'static str,
+    dirty: bool,
 }
 
 impl Mp3Player {
     pub fn new() -> Self {
-        Self {
+        let mut p = Self {
             state: PlayerState::Stopped,
             track_index: 0,
             track_count: 0,
             track_name: [0; 32],
             track_name_len: 0,
             progress: 0,
-        }
+            volume_pct: 75,
+            sample_rate: 0,
+            bitrate_kbps: 0,
+            sd_status: "No SD card",
+            dirty: true,
+        };
+        p.set_track_name("No MP3 files");
+        p
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        let d = self.dirty;
+        self.dirty = false;
+        d
     }
 
     pub fn set_track_count(&mut self, count: usize) {
         self.track_count = count;
+        self.dirty = true;
     }
 
     pub fn set_track_name(&mut self, name: &str) {
@@ -52,124 +82,297 @@ impl Mp3Player {
         let len = bytes.len().min(32);
         self.track_name[..len].copy_from_slice(&bytes[..len]);
         self.track_name_len = len;
+        self.dirty = true;
+    }
+
+    pub fn set_progress(&mut self, pct: u8) {
+        let p = pct.min(100);
+        if self.progress != p {
+            self.progress = p;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_stream_info(&mut self, sample_rate: u32, bitrate_kbps: u32) {
+        if self.sample_rate != sample_rate || self.bitrate_kbps != bitrate_kbps {
+            self.sample_rate = sample_rate;
+            self.bitrate_kbps = bitrate_kbps;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_state(&mut self, state: PlayerState) {
+        if self.state != state {
+            self.state = state;
+            self.dirty = true;
+        }
+    }
+
+    /// Map 0..=100% UI volume to ES8311 DAC register (0x00..=0xF0).
+    pub fn codec_volume_reg(&self) -> u8 {
+        if self.volume_pct == 0 {
+            0
+        } else {
+            (110u16 + (self.volume_pct as u16 * 130 / 100)).min(240) as u8
+        }
     }
 
     fn track_name_str(&self) -> &str {
         core::str::from_utf8(&self.track_name[..self.track_name_len]).unwrap_or("???")
     }
-}
 
-impl App for Mp3Player {
-    fn name(&self) -> &str { "MP3 Player" }
-
-    fn setup(&mut self) {
-        self.state = PlayerState::Stopped;
-        self.track_index = 0;
-        self.progress = 0;
-        self.set_track_name("No tracks found");
-    }
-
-    fn update(&mut self, input: &AppInput) -> AppResult {
-        // Tap = play/pause toggle
-        if input.tap {
-            self.state = match self.state {
-                PlayerState::Stopped | PlayerState::Paused => PlayerState::Playing,
-                PlayerState::Playing => PlayerState::Paused,
-            };
+    pub fn handle_input(
+        &mut self,
+        swipe: Option<SwipeDirection>,
+        tap: bool,
+        x: u16,
+        y: u16,
+    ) -> Mp3Action {
+        if let Some(SwipeDirection::Right) = swipe {
+            return Mp3Action::PrevTrack;
+        }
+        if let Some(SwipeDirection::Left) = swipe {
+            return Mp3Action::NextTrack;
         }
 
-        // Swipe right = next track
-        if let Some(SwipeDirection::Right) = input.swipe {
-            if self.track_count > 0 {
-                self.track_index = (self.track_index + 1) % self.track_count;
+        if !tap {
+            return Mp3Action::None;
+        }
+
+        let xi = x as i32;
+        let yi = y as i32;
+
+        // Transport controls row (y = 320..388): [PREV] [PLAY/PAUSE] [NEXT]
+        if yi >= 316 && yi <= 394 {
+            if xi < 140 {
+                return Mp3Action::PrevTrack;
+            } else if xi > 270 {
+                return Mp3Action::NextTrack;
+            } else {
+                return Mp3Action::TogglePlayPause;
             }
         }
-        // Swipe left = previous track
-        if let Some(SwipeDirection::Left) = input.swipe {
-            if self.track_count > 0 {
-                self.track_index = if self.track_index == 0 { self.track_count - 1 } else { self.track_index - 1 };
+
+        // Volume row (y = 404..456): [VOL-] [VOL+]
+        if yi >= 400 && yi <= 462 {
+            if xi < 170 {
+                self.volume_pct = self.volume_pct.saturating_sub(10);
+                self.dirty = true;
+                return Mp3Action::VolumeChanged(self.volume_pct);
+            } else if xi > 240 {
+                self.volume_pct = (self.volume_pct + 10).min(100);
+                self.dirty = true;
+                return Mp3Action::VolumeChanged(self.volume_pct);
             }
         }
 
-        AppResult::Continue
+        // Tapping album disc also toggles play/pause
+        if yi >= 70 && yi <= 220 {
+            return Mp3Action::TogglePlayPause;
+        }
+
+        Mp3Action::None
     }
 
-    fn render<D: DrawTarget<Color = Rgb565>>(&self, d: &mut D) {
+    pub fn render<D: DrawTarget<Color = Rgb565>>(&self, d: &mut D) {
         let _ = Rectangle::new(EgPoint::zero(), Size::new(W as u32, H as u32))
-            .into_styled(PrimitiveStyle::with_fill(Rgb565::BLACK)).draw(d);
+            .into_styled(PrimitiveStyle::with_fill(Rgb565::BLACK))
+            .draw(d);
 
         let white = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
         let cyan = MonoTextStyle::new(&FONT_10X20, Rgb565::CYAN);
-        let dim = MonoTextStyle::new(&FONT_10X20, Rgb565::CSS_GRAY);
+        let dim = MonoTextStyle::new(&FONT_8X13, Rgb565::CSS_GRAY);
 
-        // Title
-        let _ = Text::with_alignment("MP3 PLAYER", EgPoint::new(W / 2, 40), cyan, Alignment::Center).draw(d);
+        let _ = Text::with_alignment("MP3 PLAYER", EgPoint::new(W / 2, 36), cyan, Alignment::Center)
+            .draw(d);
 
-        // Album art placeholder (big circle)
-        let _ = Circle::new(EgPoint::new(W / 2 - 60, 80), 120)
-            .into_styled(PrimitiveStyle::with_fill(Rgb565::new(4, 8, 12))).draw(d);
-        let _ = Circle::new(EgPoint::new(W / 2 - 20, 120), 40)
-            .into_styled(PrimitiveStyle::with_fill(Rgb565::new(2, 4, 6))).draw(d);
-        // Music note icon
-        let _ = Text::with_alignment("~", EgPoint::new(W / 2, 150), white, Alignment::Center).draw(d);
+        // Vinyl / album circle
+        let ring_color = match self.state {
+            PlayerState::Playing => Rgb565::new(2, 22, 12),
+            PlayerState::Paused => Rgb565::new(16, 20, 2),
+            PlayerState::Stopped => Rgb565::new(4, 8, 12),
+        };
+        let _ = Circle::new(EgPoint::new(W / 2 - 52, 62), 104)
+            .into_styled(PrimitiveStyle::with_fill(ring_color))
+            .draw(d);
+        let _ = Circle::new(EgPoint::new(W / 2 - 18, 96), 36)
+            .into_styled(PrimitiveStyle::with_fill(Rgb565::BLACK))
+            .draw(d);
+        let icon = match self.state {
+            PlayerState::Playing => "||",
+            PlayerState::Paused | PlayerState::Stopped => ">",
+        };
+        let _ = Text::with_alignment(icon, EgPoint::new(W / 2, 121), white, Alignment::Center)
+            .draw(d);
 
         // Track name
         let name = self.track_name_str();
-        let _ = Text::with_alignment(name, EgPoint::new(W / 2, 240), white, Alignment::Center).draw(d);
+        let disp_name = if name.len() > 26 { &name[..26] } else { name };
+        let _ = Text::with_alignment(disp_name, EgPoint::new(W / 2, 202), white, Alignment::Center)
+            .draw(d);
 
-        // Track number
-        let mut buf = [0u8; 16];
-        let info = fmt_track(&mut buf, self.track_index + 1, self.track_count);
-        let _ = Text::with_alignment(info, EgPoint::new(W / 2, 270), dim, Alignment::Center).draw(d);
+        // Track X/Y + stream info
+        let mut buf = [0u8; 32];
+        let info = fmt_track_info(
+            &mut buf,
+            if self.track_count > 0 { self.track_index + 1 } else { 0 },
+            self.track_count,
+            self.sample_rate,
+            self.bitrate_kbps,
+        );
+        let _ = Text::with_alignment(info, EgPoint::new(W / 2, 228), dim, Alignment::Center)
+            .draw(d);
 
         // Progress bar
-        let bar_w = 300i32;
+        let bar_w = 320i32;
         let bar_x = (W - bar_w) / 2;
-        let bar_y = 300;
+        let bar_y = 256;
         let _ = RoundedRectangle::with_equal_corners(
-            Rectangle::new(EgPoint::new(bar_x, bar_y), Size::new(bar_w as u32, 8)),
-            Size::new(4, 4),
-        ).into_styled(PrimitiveStyle::with_fill(Rgb565::new(4, 8, 4))).draw(d);
+            Rectangle::new(EgPoint::new(bar_x, bar_y), Size::new(bar_w as u32, 10)),
+            Size::new(5, 5),
+        )
+        .into_styled(PrimitiveStyle::with_fill(Rgb565::new(4, 8, 6)))
+        .draw(d);
         let fill_w = (self.progress as i32 * bar_w) / 100;
         if fill_w > 0 {
             let _ = RoundedRectangle::with_equal_corners(
-                Rectangle::new(EgPoint::new(bar_x, bar_y), Size::new(fill_w as u32, 8)),
-                Size::new(4, 4),
-            ).into_styled(PrimitiveStyle::with_fill(Rgb565::CYAN)).draw(d);
+                Rectangle::new(EgPoint::new(bar_x, bar_y), Size::new(fill_w as u32, 10)),
+                Size::new(5, 5),
+            )
+            .into_styled(PrimitiveStyle::with_fill(Rgb565::CYAN))
+            .draw(d);
         }
 
-        // Play/Pause/Stop controls
-        let ctrl_y = 350;
-        let state_text = match self.state {
-            PlayerState::Stopped => "STOPPED",
-            PlayerState::Playing => "PLAYING",
-            PlayerState::Paused => "PAUSED",
+        // State label
+        let (st_txt, st_col) = match self.state {
+            PlayerState::Playing => ("PLAYING", Rgb565::GREEN),
+            PlayerState::Paused => ("PAUSED", Rgb565::YELLOW),
+            PlayerState::Stopped => ("STOPPED", Rgb565::CSS_GRAY),
         };
-        let state_color = match self.state {
-            PlayerState::Playing => Rgb565::GREEN,
-            PlayerState::Paused => Rgb565::YELLOW,
-            PlayerState::Stopped => Rgb565::RED,
+        let _ = Text::with_alignment(
+            st_txt,
+            EgPoint::new(W / 2, 298),
+            MonoTextStyle::new(&FONT_10X20, st_col),
+            Alignment::Center,
+        )
+        .draw(d);
+
+        // Transport buttons: [<<] [PLAY/PAUSE] [>>]
+        let btn_y = 324;
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(EgPoint::new(26, btn_y), Size::new(96, 58)),
+            Size::new(12, 12),
+        )
+        .into_styled(PrimitiveStyle::with_fill(Rgb565::new(4, 8, 12)))
+        .draw(d);
+        let _ = Text::with_alignment("<<", EgPoint::new(74, btn_y + 36), white, Alignment::Center)
+            .draw(d);
+
+        let play_bg = if self.state == PlayerState::Playing {
+            Rgb565::new(18, 20, 0)
+        } else {
+            Rgb565::new(0, 20, 8)
         };
-        let _ = Text::with_alignment(state_text, EgPoint::new(W / 2, ctrl_y),
-            MonoTextStyle::new(&FONT_10X20, state_color), Alignment::Center).draw(d);
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(EgPoint::new(138, btn_y), Size::new(134, 58)),
+            Size::new(12, 12),
+        )
+        .into_styled(PrimitiveStyle::with_fill(play_bg))
+        .draw(d);
+        let play_label = if self.state == PlayerState::Playing {
+            "PAUSE"
+        } else {
+            "PLAY"
+        };
+        let _ = Text::with_alignment(play_label, EgPoint::new(205, btn_y + 36), white, Alignment::Center)
+            .draw(d);
 
-        // Controls hint
-        let _ = Text::with_alignment("TAP: Play/Pause", EgPoint::new(W / 2, ctrl_y + 40), dim, Alignment::Center).draw(d);
-        let _ = Text::with_alignment("SWIPE: Prev/Next", EgPoint::new(W / 2, ctrl_y + 65), dim, Alignment::Center).draw(d);
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(EgPoint::new(288, btn_y), Size::new(96, 58)),
+            Size::new(12, 12),
+        )
+        .into_styled(PrimitiveStyle::with_fill(Rgb565::new(4, 8, 12)))
+        .draw(d);
+        let _ = Text::with_alignment(">>", EgPoint::new(336, btn_y + 36), white, Alignment::Center)
+            .draw(d);
 
-        // SD card status
-        let _ = Text::with_alignment("SD: /mp3/", EgPoint::new(W / 2, H - 20), dim, Alignment::Center).draw(d);
+        // Volume controls row
+        let vol_y = 404;
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(EgPoint::new(40, vol_y), Size::new(92, 44)),
+            Size::new(10, 10),
+        )
+        .into_styled(PrimitiveStyle::with_fill(Rgb565::new(5, 8, 8)))
+        .draw(d);
+        let _ = Text::with_alignment("VOL-", EgPoint::new(86, vol_y + 29), white, Alignment::Center)
+            .draw(d);
+
+        let mut vbuf = [0u8; 8];
+        let vstr = fmt_vol(&mut vbuf, self.volume_pct);
+        let _ = Text::with_alignment(vstr, EgPoint::new(205, vol_y + 29), cyan, Alignment::Center)
+            .draw(d);
+
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(EgPoint::new(278, vol_y), Size::new(92, 44)),
+            Size::new(10, 10),
+        )
+        .into_styled(PrimitiveStyle::with_fill(Rgb565::new(5, 8, 8)))
+        .draw(d);
+        let _ = Text::with_alignment("VOL+", EgPoint::new(324, vol_y + 29), white, Alignment::Center)
+            .draw(d);
+
+        // Footer SD status
+        let _ = Text::with_alignment(self.sd_status, EgPoint::new(W / 2, H - 16), dim, Alignment::Center)
+            .draw(d);
     }
 }
 
-fn fmt_track<'a>(buf: &'a mut [u8; 16], current: usize, total: usize) -> &'a str {
+fn push_u32(buf: &mut [u8], p: &mut usize, mut v: u32) {
+    if v == 0 {
+        if *p < buf.len() { buf[*p] = b'0'; *p += 1; }
+        return;
+    }
+    let mut digits = [0u8; 10];
+    let mut n = 0;
+    while v > 0 && n < 10 {
+        digits[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        if *p < buf.len() { buf[*p] = digits[n]; *p += 1; }
+    }
+}
+
+fn fmt_track_info<'a>(
+    buf: &'a mut [u8; 32],
+    current: usize,
+    total: usize,
+    sr: u32,
+    kbps: u32,
+) -> &'a str {
     let mut p = 0;
-    // "Track X/Y"
-    for &c in b"Track " { buf[p] = c; p += 1; }
-    if current >= 10 { buf[p] = b'0' + (current / 10) as u8; p += 1; }
-    buf[p] = b'0' + (current % 10) as u8; p += 1;
+    for &b in b"Track " { buf[p] = b; p += 1; }
+    push_u32(buf, &mut p, current as u32);
     buf[p] = b'/'; p += 1;
-    if total >= 10 { buf[p] = b'0' + (total / 10) as u8; p += 1; }
-    buf[p] = b'0' + (total % 10) as u8; p += 1;
+    push_u32(buf, &mut p, total as u32);
+    if sr > 0 {
+        for &b in b" | " { if p < buf.len() { buf[p] = b; p += 1; } }
+        push_u32(buf, &mut p, sr / 1000);
+        for &b in b"kHz" { if p < buf.len() { buf[p] = b; p += 1; } }
+    }
+    if kbps > 0 {
+        if p < buf.len() { buf[p] = b' '; p += 1; }
+        push_u32(buf, &mut p, kbps);
+        if p < buf.len() { buf[p] = b'k'; p += 1; }
+    }
     core::str::from_utf8(&buf[..p]).unwrap_or("Track ?/?")
+}
+
+fn fmt_vol<'a>(buf: &'a mut [u8; 8], vol: u8) -> &'a str {
+    let mut p = 0;
+    push_u32(buf, &mut p, vol as u32);
+    buf[p] = b'%'; p += 1;
+    core::str::from_utf8(&buf[..p]).unwrap_or("?%")
 }

@@ -1,6 +1,6 @@
 [package]
 name = "waveshare-watch-rs"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
@@ -34,7 +34,6 @@ esp-radio = { version = "0.17.0", features = ["esp32s3", "wifi", "ble", "coex", 
 embassy-net = { version = "0.9.0", features = ["dhcpv4", "medium-ethernet", "tcp", "udp", "dns"] }
 
 # Peripheral drivers
-axp2101-embedded = "0.3"
 embedded-sdmmc = "0.8"
 embedded-io = "0.6"
 embedded-io-async = "0.6"
@@ -47,4 +46,7 @@ opt-level = "s"
 
 [profile.release]
 opt-level = "s"
-lto = true
+lto = "fat"
+codegen-units = 1
+strip = true
+debug = false

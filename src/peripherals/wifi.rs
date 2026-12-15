@@ -1,14 +1,7 @@
-// WiFi module - async connection + NTP time sync
-// Uses esp-radio + embassy-net
+// WiFi credentials and connection state types.
+// Radio initialization is fully lazy so WiFi/BLE draw 0 mA when disabled.
 
-// NOTE: WiFi initialization requires significant resources:
-// - ~300KB heap for WiFi buffers
-// - Timer group for radio stack
-// - Dedicated async tasks for network processing
-//
-// WiFi will be initialized on-demand (from Settings page)
-// not at boot, to save power and memory.
-
+#[derive(Clone)]
 pub struct WifiConfig {
     pub ssid: [u8; 32],
     pub ssid_len: usize,
@@ -18,10 +11,19 @@ pub struct WifiConfig {
 
 impl WifiConfig {
     pub fn new() -> Self {
-        Self {
-            ssid: [0; 32], ssid_len: 0,
-            password: [0; 64], pass_len: 0,
+        let mut cfg = Self {
+            ssid: [0; 32],
+            ssid_len: 0,
+            password: [0; 64],
+            pass_len: 0,
+        };
+        if let Some(s) = option_env!("WIFI_SSID") {
+            cfg.set_ssid(s);
         }
+        if let Some(p) = option_env!("WIFI_PASS") {
+            cfg.set_password(p);
+        }
+        cfg
     }
 
     pub fn set_ssid(&mut self, s: &str) {
@@ -41,35 +43,20 @@ impl WifiConfig {
     pub fn ssid_str(&self) -> &str {
         core::str::from_utf8(&self.ssid[..self.ssid_len]).unwrap_or("")
     }
+
+    pub fn password_str(&self) -> &str {
+        core::str::from_utf8(&self.password[..self.pass_len]).unwrap_or("")
+    }
+
+    pub fn has_ssid(&self) -> bool {
+        self.ssid_len > 0
+    }
 }
 
-// WiFi connection state
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WifiState {
     Disconnected,
     Connecting,
     Connected,
     Error,
 }
-
-/// Scan results (SSID + signal strength)
-pub struct ScanResult {
-    pub ssid: [u8; 32],
-    pub ssid_len: usize,
-    pub rssi: i8,
-}
-
-impl ScanResult {
-    pub fn ssid_str(&self) -> &str {
-        core::str::from_utf8(&self.ssid[..self.ssid_len]).unwrap_or("?")
-    }
-}
-
-// TODO: Implement actual WiFi scan using esp-radio wifi_controller.scan()
-// The full implementation requires:
-// 1. esp_radio::init_wifi() with RNG + radio clocks
-// 2. embassy_net::Stack with DHCP config
-// 3. Spawned network task for packet processing
-// 4. NTP client for time sync
-//
-// This will be wired up when we add a Settings page with WiFi config UI.

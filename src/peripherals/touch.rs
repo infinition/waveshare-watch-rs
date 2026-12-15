@@ -1,5 +1,5 @@
-// FT3168 Touch Controller driver
-// Reference: Arduino_FT3x68.h - I2C address 0x38
+// FT3168 Capacitive Touch Controller driver
+// Uses a single 5-byte I2C burst read for minimal bus latency.
 
 use embedded_hal::i2c::I2c;
 
@@ -7,10 +7,6 @@ const FT3168_ADDR: u8 = 0x38;
 
 // Registers
 const REG_FINGER_NUM: u8 = 0x02;
-const REG_X1_H: u8 = 0x03;
-const REG_X1_L: u8 = 0x04;
-const REG_Y1_H: u8 = 0x05;
-const REG_Y1_L: u8 = 0x06;
 const REG_POWER_MODE: u8 = 0xA5;
 const REG_GESTURE_ID: u8 = 0xD3;
 
@@ -34,7 +30,7 @@ pub enum Gesture {
     Unknown(u8),
 }
 
-/// Detected swipe gesture with start/end coordinates
+/// Detected swipe or tap gesture with start/end coordinates.
 #[derive(Debug, Clone, Copy)]
 pub struct SwipeEvent {
     pub direction: SwipeDirection,
@@ -55,7 +51,6 @@ pub enum SwipeDirection {
 
 pub struct Ft3168Touch<I> {
     i2c: I,
-    // Swipe tracking state
     tracking: bool,
     start_x: u16,
     start_y: u16,
@@ -85,45 +80,39 @@ impl<I: I2c> Ft3168Touch<I> {
         self.i2c.write(FT3168_ADDR, &[reg, val])
     }
 
-    /// Initialize touch controller in monitor power mode.
+    /// Initialize touch controller in monitor power mode (low idle power, wakes on touch).
     pub fn init(&mut self) -> Result<(), I::Error> {
-        // Set power mode to monitor (triggers on touch)
-        self.write_reg(REG_POWER_MODE, 0x01)?;
-        Ok(())
+        self.write_reg(REG_POWER_MODE, 0x01)
     }
 
-    /// Read current touch state. Returns None if no touch.
+    /// Read current touch state using a single 5-byte I2C burst (0x02..=0x06).
     pub fn read(&mut self) -> Result<Option<TouchPoint>, I::Error> {
-        let fingers = self.read_reg(REG_FINGER_NUM)?;
+        let mut buf = [0u8; 5];
+        self.i2c.write_read(FT3168_ADDR, &[REG_FINGER_NUM], &mut buf)?;
+        let fingers = buf[0] & 0x0F;
         if fingers == 0 {
             return Ok(None);
         }
 
-        let x_h = self.read_reg(REG_X1_H)? as u16;
-        let x_l = self.read_reg(REG_X1_L)? as u16;
-        let y_h = self.read_reg(REG_Y1_H)? as u16;
-        let y_l = self.read_reg(REG_Y1_L)? as u16;
+        let x = (((buf[1] as u16) & 0x0F) << 8) | (buf[2] as u16);
+        let y = (((buf[3] as u16) & 0x0F) << 8) | (buf[4] as u16);
 
-        let x = ((x_h & 0x0F) << 8) | x_l;
-        let y = ((y_h & 0x0F) << 8) | y_l;
-
-        Ok(Some(TouchPoint {
-            x,
-            y,
-            fingers,
-        }))
+        Ok(Some(TouchPoint { x, y, fingers }))
     }
 
-    /// Poll touch and detect swipe gestures.
-    /// Returns Some(SwipeEvent) when a finger is lifted after movement.
-    /// Returns current touch position for live tracking.
+    /// Reset gesture tracking state (useful when switching screens or waking from sleep).
+    pub fn reset_tracking(&mut self) {
+        self.tracking = false;
+    }
+
+    /// Poll touch and detect swipe/tap gestures.
+    /// Returns (live_point, completed_event_on_release).
     pub fn poll(&mut self) -> Result<(Option<TouchPoint>, Option<SwipeEvent>), I::Error> {
         let point = self.read()?;
 
         match point {
             Some(tp) => {
                 if !self.tracking {
-                    // New touch started
                     self.tracking = true;
                     self.start_x = tp.x;
                     self.start_y = tp.y;
@@ -134,25 +123,19 @@ impl<I: I2c> Ft3168Touch<I> {
             }
             None => {
                 if self.tracking {
-                    // Finger lifted - determine swipe
                     self.tracking = false;
                     let dx = self.last_x as i32 - self.start_x as i32;
                     let dy = self.last_y as i32 - self.start_y as i32;
                     let abs_dx = dx.unsigned_abs();
                     let abs_dy = dy.unsigned_abs();
 
-                    // Require dominant axis to be at least 1.5x the other
-                    // to prevent diagonal swipes from triggering left/right
-                    let direction = if abs_dx < 30 && abs_dy < 30 {
+                    let direction = if abs_dx < 26 && abs_dy < 26 {
                         SwipeDirection::Tap
                     } else if abs_dx > abs_dy * 3 / 2 {
-                        // Clearly horizontal
                         if dx > 0 { SwipeDirection::Right } else { SwipeDirection::Left }
                     } else if abs_dy > abs_dx * 3 / 2 {
-                        // Clearly vertical
                         if dy > 0 { SwipeDirection::Down } else { SwipeDirection::Up }
                     } else {
-                        // Diagonal - treat as tap (ignore)
                         SwipeDirection::Tap
                     };
 
@@ -171,7 +154,7 @@ impl<I: I2c> Ft3168Touch<I> {
         }
     }
 
-    /// Read gesture ID.
+    /// Read hardware gesture ID register.
     pub fn read_gesture(&mut self) -> Result<Gesture, I::Error> {
         let id = self.read_reg(REG_GESTURE_ID)?;
         Ok(match id {

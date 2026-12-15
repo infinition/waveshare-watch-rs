@@ -96,7 +96,7 @@ pub struct RenderOutcome {
 
 pub struct WatchFace {
     hours: u8, minutes: u8, seconds: u8,
-    battery_percent: u8, battery_voltage: u16, is_charging: bool,
+    battery_present: bool, battery_percent: u8, battery_voltage: u16, is_charging: bool,
     accel_x: i16, accel_y: i16, accel_z: i16,
     prev_ball_x: i32, prev_ball_y: i32,
     day: u8, month: u8, year: u8,
@@ -106,8 +106,7 @@ pub struct WatchFace {
     pub gyro_enabled: bool,
     /// Display brightness 0..255, controlled by the slider on the watchface.
     pub brightness: u8,
-    /// CPU frequency in MHz. Cycles through 80/160/240 on tap.
-    /// Only takes effect on next reboot (esp-hal doesn't expose runtime DVFS).
+    /// Live CPU frequency in MHz (80 / 160 / 240).
     pub cpu_mhz: u16,
 }
 
@@ -115,16 +114,16 @@ impl WatchFace {
     pub fn new() -> Self {
         Self {
             hours: 0, minutes: 0, seconds: 0,
-            battery_percent: 0, battery_voltage: 0, is_charging: false,
+            battery_present: false, battery_percent: 0, battery_voltage: 0, is_charging: false,
             accel_x: 0, accel_y: 0, accel_z: 0,
             prev_ball_x: GYRO_CX, prev_ball_y: GYRO_CY,
-            day: 6, month: 4, year: 26,
+            day: 1, month: 1, year: 26,
             full_redraw: true, time_changed: false, battery_changed: false, gyro_changed: false,
             wifi_connected: false,
             ble_on: false,
-            gyro_enabled: false, // off by default to save battery
-            brightness: 0xA0,   // default ~63%
-            cpu_mhz: 160,
+            gyro_enabled: false,
+            brightness: 0xA0,
+            cpu_mhz: 80,
         }
     }
 
@@ -136,11 +135,21 @@ impl WatchFace {
     }
 
     pub fn update_date(&mut self, day: u8, month: u8, year: u8) {
-        self.day = day; self.month = month; self.year = year;
+        if self.day != day || self.month != month || self.year != year {
+            self.day = day;
+            self.month = month;
+            self.year = year;
+            self.full_redraw = true;
+        }
     }
 
-    pub fn update_battery(&mut self, pct: u8, mv: u16, chg: bool) {
-        if self.battery_percent != pct || self.battery_voltage != mv || self.is_charging != chg {
+    pub fn update_battery(&mut self, present: bool, pct: u8, mv: u16, chg: bool) {
+        if self.battery_present != present
+            || self.battery_percent != pct
+            || self.battery_voltage != mv
+            || self.is_charging != chg
+        {
+            self.battery_present = present;
             self.battery_percent = pct;
             self.battery_voltage = mv;
             self.is_charging = chg;
@@ -494,7 +503,7 @@ impl WatchFace {
         let w = board::LCD_WIDTH as i32;
         let h = board::LCD_HEIGHT as i32;
 
-        // Full clear to black — this is the cheapest possible AMOLED state.
+        // Full clear to black, the cheapest possible AMOLED state.
         Rectangle::new(Point::zero(), Size::new(w as u32, h as u32))
             .into_styled(PrimitiveStyle::with_fill(Rgb565::BLACK))
             .draw(d)?;
@@ -515,9 +524,13 @@ impl WatchFace {
         // The segments::draw_time function draws all 8 chars; we'll use a custom call.
         segments::draw_hhmm(d, cx, cy, self.hours, self.minutes, dim_white, Rgb565::BLACK)?;
 
-        // Tiny battery indicator at the bottom (3 chars max: "99%")
+        // Tiny battery or USB indicator at the bottom
         let mut buf = [0u8; 4];
-        let s = fmt_bat_short(&mut buf, self.battery_percent);
+        let s = if self.battery_present {
+            fmt_bat_short(&mut buf, self.battery_percent)
+        } else {
+            "USB"
+        };
         let style = MonoTextStyle::new(&FONT_10X20, Rgb565::new(8, 16, 8));
         Text::with_alignment(s, Point::new(cx, cy + 110), style, Alignment::Center).draw(d)?;
 
@@ -670,12 +683,20 @@ impl WatchFace {
     }
 
     fn draw_battery<D: DrawTarget<Color = Rgb565>>(&self, d: &mut D, cx: i32, y: i32) -> Result<(), D::Error> {
-        let bw = 200i32; let bh = 20i32; let bx = cx - bw/2;
+        let bw = 200i32; let bh = 20i32; let bx = cx - bw / 2;
 
         RoundedRectangle::with_equal_corners(
             Rectangle::new(Point::new(bx, y), Size::new(bw as u32, bh as u32)),
             Size::new(4, 4),
         ).into_styled(PrimitiveStyle::with_stroke(Rgb565::WHITE, 2)).draw(d)?;
+
+        if !self.battery_present {
+            Rectangle::new(Point::new(bx + 3, y + 3), Size::new((bw - 6) as u32, (bh - 6) as u32))
+                .into_styled(PrimitiveStyle::with_fill(Rgb565::new(0, 14, 22))).draw(d)?;
+            let st = MonoTextStyle::new(&FONT_10X20, Rgb565::CYAN);
+            Text::with_alignment("USB POWER", Point::new(cx, y + bh + 25), st, Alignment::Center).draw(d)?;
+            return Ok(());
+        }
 
         let fw = ((self.battery_percent as i32).min(100) * (bw - 6)) / 100;
         let fc = if self.battery_percent > 50 { Rgb565::GREEN }
@@ -683,7 +704,7 @@ impl WatchFace {
             else { Rgb565::RED };
 
         if fw > 0 {
-            Rectangle::new(Point::new(bx+3, y+3), Size::new(fw as u32, (bh-6) as u32))
+            Rectangle::new(Point::new(bx + 3, y + 3), Size::new(fw as u32, (bh - 6) as u32))
                 .into_styled(PrimitiveStyle::with_fill(fc)).draw(d)?;
         }
 
@@ -777,14 +798,4 @@ fn fmt_bat_short<'a>(buf: &'a mut [u8; 4], pct: u8) -> &'a str {
     else { buf[p]=b'0'+pct; p+=1; }
     buf[p]=b'%'; p+=1;
     core::str::from_utf8(&buf[..p]).unwrap_or("?%")
-}
-
-fn fmt_mv<'a>(buf: &'a mut [u8; 12], mv: u16) -> &'a str {
-    let mut p = 0;
-    if mv >= 1000 { buf[p]=b'0'+(mv/1000) as u8; p+=1; }
-    buf[p]=b'0'+((mv/100)%10) as u8; p+=1;
-    buf[p]=b'0'+((mv/10)%10) as u8; p+=1;
-    buf[p]=b'0'+(mv%10) as u8; p+=1;
-    for &c in b"mV" { buf[p]=c; p+=1; }
-    core::str::from_utf8(&buf[..p]).unwrap_or("????mV")
 }

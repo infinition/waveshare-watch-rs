@@ -70,7 +70,7 @@ pub fn draw_hhmm<D: DrawTarget<Color = Rgb565>>(
     d: &mut D, center_x: i32, y: i32,
     h: u8, m: u8, color: Rgb565, bg: Rgb565,
 ) -> Result<(), D::Error> {
-    // Bigger than the normal watchface — fewer chars so we have horizontal room.
+    // Bigger than the normal watchface: fewer chars so we have horizontal room.
     let dw = 56; let dh = 96; let t = 8; let gap = 8; let cw = 18;
     let total = 4*dw + cw + 5*gap;
     let mut x = center_x - total/2;

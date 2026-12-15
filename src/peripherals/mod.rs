@@ -9,3 +9,5 @@ pub mod sdcard;
 pub mod http;
 pub mod cpu_clock;
 pub mod ble;
+pub mod radio_manager;
+pub mod mp3_engine;
