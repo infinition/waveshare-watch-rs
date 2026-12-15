@@ -142,7 +142,7 @@ impl SettingsApp {
         // Password field (y = 112..164)
         if yi >= 112 && yi < 166 {
             // Eye / show-password toggle on the right edge (x >= 325)
-            if xi >= 325 {
+            if xi >= 312 {
                 self.show_password = !self.show_password;
                 self.dirty = true;
                 return SettingsAction::None;
@@ -204,28 +204,28 @@ impl SettingsApp {
         let _ = Text::with_alignment("SETTINGS", EgPoint::new(205, 32), title, Alignment::Center)
             .draw(d);
 
-        // SSID field
+        // SSID field (inset from rounded top corners)
         let ssid_bg = if self.active_field == SettingsField::Ssid && self.editing {
             Rgb565::new(2, 12, 14)
         } else {
             Rgb565::new(3, 6, 4)
         };
         let _ = RoundedRectangle::with_equal_corners(
-            Rectangle::new(EgPoint::new(14, 52), Size::new(382, 52)),
-            Size::new(8, 8),
+            Rectangle::new(EgPoint::new(26, 54), Size::new(358, 50)),
+            Size::new(10, 10),
         )
         .into_styled(PrimitiveStyle::with_fill(ssid_bg))
         .draw(d);
-        let _ = Text::new("WiFi SSID", EgPoint::new(24, 68), label).draw(d);
+        let _ = Text::new("WiFi SSID", EgPoint::new(36, 70), label).draw(d);
         let ssid = self.wifi_config.ssid_str();
         let ssid_disp = if ssid.is_empty() {
             "(tap to enter)"
-        } else if ssid.len() > 34 {
-            &ssid[..34]
+        } else if ssid.len() > 30 {
+            &ssid[..30]
         } else {
             ssid
         };
-        let _ = Text::new(ssid_disp, EgPoint::new(24, 94), value).draw(d);
+        let _ = Text::new(ssid_disp, EgPoint::new(36, 95), value).draw(d);
 
         // Password field
         let pass_bg = if self.active_field == SettingsField::Password && self.editing {
@@ -234,34 +234,34 @@ impl SettingsApp {
             Rgb565::new(3, 6, 4)
         };
         let _ = RoundedRectangle::with_equal_corners(
-            Rectangle::new(EgPoint::new(14, 112), Size::new(382, 52)),
-            Size::new(8, 8),
+            Rectangle::new(EgPoint::new(26, 112), Size::new(358, 50)),
+            Size::new(10, 10),
         )
         .into_styled(PrimitiveStyle::with_fill(pass_bg))
         .draw(d);
-        let _ = Text::new("Password", EgPoint::new(24, 128), label).draw(d);
+        let _ = Text::new("Password", EgPoint::new(36, 128), label).draw(d);
         let pass = self.wifi_config.password_str();
         if pass.is_empty() {
-            let _ = Text::new("(tap to enter)", EgPoint::new(24, 154), value).draw(d);
+            let _ = Text::new("(tap to enter)", EgPoint::new(36, 153), value).draw(d);
         } else if self.show_password {
-            let disp = if pass.len() > 28 { &pass[..28] } else { pass };
-            let _ = Text::new(disp, EgPoint::new(24, 154), value).draw(d);
+            let disp = if pass.len() > 24 { &pass[..24] } else { pass };
+            let _ = Text::new(disp, EgPoint::new(36, 153), value).draw(d);
         } else {
-            let stars = [b'*'; 20];
-            let n = pass.len().min(20);
+            let stars = [b'*'; 18];
+            let n = pass.len().min(18);
             let s = core::str::from_utf8(&stars[..n]).unwrap_or("****");
-            let _ = Text::new(s, EgPoint::new(24, 154), value).draw(d);
+            let _ = Text::new(s, EgPoint::new(36, 153), value).draw(d);
         }
         // Show/Hide button inside password row
         let _ = RoundedRectangle::with_equal_corners(
-            Rectangle::new(EgPoint::new(330, 122), Size::new(58, 32)),
+            Rectangle::new(EgPoint::new(318, 121), Size::new(56, 32)),
             Size::new(6, 6),
         )
         .into_styled(PrimitiveStyle::with_fill(Rgb565::new(5, 10, 8)))
         .draw(d);
         let _ = Text::with_alignment(
             if self.show_password { "HIDE" } else { "SHOW" },
-            EgPoint::new(359, 143),
+            EgPoint::new(346, 142),
             MonoTextStyle::new(&FONT_8X13, Rgb565::CYAN),
             Alignment::Center,
         )

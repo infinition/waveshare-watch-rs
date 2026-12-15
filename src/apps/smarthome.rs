@@ -1,5 +1,5 @@
 // Smart Home / HTTP API controller
-// Direct hit-testing on tapped button + dirty-driven rendering + HTTP GET/POST dispatch.
+// Live 1:1 touch drag + kinetic scrolling + rounded-corner safe cards + HTTP GET/POST dispatch.
 
 use embedded_graphics::geometry::Point as EgPoint;
 use embedded_graphics::mono_font::ascii::{FONT_8X13, FONT_10X20};
@@ -9,14 +9,14 @@ use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::{PrimitiveStyle, Rectangle, RoundedRectangle};
 use embedded_graphics::text::{Alignment, Text};
 
-use crate::peripherals::touch::SwipeDirection;
+use crate::peripherals::touch::TouchPoint;
 
 const W: i32 = 410;
 const H: i32 = 502;
-const BTN_H: i32 = 55;
-const BTN_GAP: i32 = 6;
-const BTN_MARGIN: i32 = 15;
-const LIST_Y: i32 = 55;
+const BTN_H: i32 = 56;
+const BTN_GAP: i32 = 8;
+const BTN_MARGIN: i32 = 28;
+const LIST_Y: i32 = 64;
 const MAX_BUTTONS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,7 +93,12 @@ impl ApiButton {
 pub struct SmartHomeApp {
     buttons: [ApiButton; MAX_BUTTONS],
     count: usize,
-    scroll_offset: i32,
+    scroll_y: f32,
+    vel_y: f32,
+    dragging: bool,
+    drag_start_y: i32,
+    last_y: i32,
+    moved_far: bool,
     selected: Option<usize>,
     dirty: bool,
 }
@@ -112,7 +117,12 @@ impl SmartHomeApp {
                 ApiButton::empty(),
             ],
             count: 0,
-            scroll_offset: 0,
+            scroll_y: 0.0,
+            vel_y: 0.0,
+            dragging: false,
+            drag_start_y: 0,
+            last_y: 0,
+            moved_far: false,
             selected: None,
             dirty: true,
         };
@@ -128,13 +138,28 @@ impl SmartHomeApp {
     }
 
     pub fn setup(&mut self) {
-        self.scroll_offset = 0;
+        self.scroll_y = 0.0;
+        self.vel_y = 0.0;
+        self.dragging = false;
         self.selected = None;
         for btn in &mut self.buttons[..self.count] {
             btn.state = ButtonState::Idle;
             btn.response_len = 0;
         }
         self.dirty = true;
+    }
+
+    fn max_scroll(&self) -> f32 {
+        let total = LIST_Y + (self.count as i32) * (BTN_H + BTN_GAP) + 56;
+        (total - H).max(0) as f32
+    }
+
+    pub fn is_animating(&self) -> bool {
+        let max_s = self.max_scroll();
+        self.dragging
+            || self.vel_y.abs() > 0.35
+            || self.scroll_y < -0.5
+            || self.scroll_y > max_s + 0.5
     }
 
     pub fn take_dirty(&mut self) -> bool {
@@ -166,40 +191,84 @@ impl SmartHomeApp {
         }
     }
 
-    pub fn handle_input(&mut self, swipe: Option<SwipeDirection>, tap: bool, tap_y: u16) {
-        match swipe {
-            Some(SwipeDirection::Up) => {
-                let max = ((self.count as i32) * (BTN_H + BTN_GAP) - 380).max(0);
-                let next = (self.scroll_offset + 80).min(max);
-                if next != self.scroll_offset {
-                    self.scroll_offset = next;
-                    self.dirty = true;
-                }
-            }
-            Some(SwipeDirection::Down) => {
-                let next = (self.scroll_offset - 80).max(0);
-                if next != self.scroll_offset {
-                    self.scroll_offset = next;
-                    self.dirty = true;
-                }
-            }
-            _ => {}
-        }
+    pub fn update_touch(&mut self, live_touch: Option<TouchPoint>, dt_ms: u32) {
+        let max_s = self.max_scroll();
+        let dt = (dt_ms as f32 / 16.67).clamp(0.25, 3.0);
 
-        if tap {
-            let y = tap_y as i32 + self.scroll_offset;
-            for i in 0..self.count {
-                let item_y = LIST_Y + i as i32 * (BTN_H + BTN_GAP);
-                if y >= item_y && y < item_y + BTN_H {
-                    self.selected = Some(i);
+        match live_touch {
+            Some(tp) => {
+                let y = tp.y as i32;
+                if !self.dragging {
+                    self.dragging = true;
+                    self.drag_start_y = y;
+                    self.last_y = y;
+                    self.moved_far = false;
+                    self.vel_y = 0.0;
+                } else {
+                    let dy = y - self.last_y;
+                    if (y - self.drag_start_y).abs() > 14 {
+                        self.moved_far = true;
+                    }
+                    if dy != 0 {
+                        let factor = if self.scroll_y < 0.0 || self.scroll_y > max_s {
+                            0.35
+                        } else {
+                            1.0
+                        };
+                        self.scroll_y = (self.scroll_y - dy as f32 * factor).clamp(-60.0, max_s + 60.0);
+                        self.vel_y = (self.vel_y * 0.45 + (-(dy as f32) / dt) * 0.55).clamp(-40.0, 40.0);
+                        self.dirty = true;
+                    }
+                    self.last_y = y;
+                }
+            }
+            None => {
+                if self.dragging {
+                    self.dragging = false;
+                    if !self.moved_far {
+                        self.vel_y = 0.0;
+                        let content_y = self.last_y + self.scroll_y as i32;
+                        for i in 0..self.count {
+                            let item_y = LIST_Y + i as i32 * (BTN_H + BTN_GAP);
+                            if content_y >= item_y && content_y < item_y + BTN_H {
+                                self.selected = Some(i);
+                                self.dirty = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let prev = self.scroll_y;
+                if self.scroll_y < 0.0 {
+                    self.vel_y *= 0.65;
+                    self.scroll_y *= 0.72;
+                    if self.scroll_y > -0.5 {
+                        self.scroll_y = 0.0;
+                        self.vel_y = 0.0;
+                    }
+                } else if self.scroll_y > max_s {
+                    self.vel_y *= 0.65;
+                    let over = self.scroll_y - max_s;
+                    self.scroll_y = max_s + over * 0.72;
+                    if over < 0.5 {
+                        self.scroll_y = max_s;
+                        self.vel_y = 0.0;
+                    }
+                } else if self.vel_y.abs() > 0.35 {
+                    self.scroll_y += self.vel_y * dt;
+                    self.vel_y *= 0.90;
+                } else {
+                    self.vel_y = 0.0;
+                }
+
+                if (self.scroll_y - prev).abs() > 0.25 {
                     self.dirty = true;
-                    break;
                 }
             }
         }
     }
 
-    /// Take pending HTTP request if a button was tapped.
     pub fn take_pending_request(&mut self) -> Option<(usize, alloc::string::String, HttpMethod)> {
         let idx = self.selected.take()?;
         if idx >= self.count {
@@ -222,14 +291,23 @@ impl SmartHomeApp {
         let white = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
         let dim = MonoTextStyle::new(&FONT_8X13, Rgb565::CSS_GRAY);
 
-        let _ = Text::with_alignment("SMART HOME", EgPoint::new(W / 2, 35), title, Alignment::Center)
-            .draw(d);
-
+        let scroll = self.scroll_y as i32;
         for i in 0..self.count {
-            let y = LIST_Y + i as i32 * (BTN_H + BTN_GAP) - self.scroll_offset;
-            if y + BTN_H < 0 || y > H {
+            let y = LIST_Y + i as i32 * (BTN_H + BTN_GAP) - scroll;
+            if y + BTN_H < 48 || y > H - 28 {
                 continue;
             }
+
+            let cy = y + BTN_H / 2;
+            let edge_inset = if cy < 96 {
+                ((96 - cy) * 24 / 96).clamp(0, 24)
+            } else if cy > 406 {
+                ((cy - 406) * 24 / 96).clamp(0, 24)
+            } else {
+                0
+            };
+            let mx = BTN_MARGIN + edge_inset;
+            let card_w = (W - 2 * mx).max(180);
 
             let btn = &self.buttons[i];
             let bg = match btn.state {
@@ -240,11 +318,8 @@ impl SmartHomeApp {
             };
 
             let _ = RoundedRectangle::with_equal_corners(
-                Rectangle::new(
-                    EgPoint::new(BTN_MARGIN, y),
-                    Size::new((W - 2 * BTN_MARGIN) as u32, BTN_H as u32),
-                ),
-                Size::new(10, 10),
+                Rectangle::new(EgPoint::new(mx, y), Size::new(card_w as u32, BTN_H as u32)),
+                Size::new(12, 12),
             )
             .into_styled(PrimitiveStyle::with_fill(bg))
             .draw(d);
@@ -253,7 +328,7 @@ impl SmartHomeApp {
                 HttpMethod::Get => "GET",
                 HttpMethod::Post => "POST",
             };
-            let _ = Text::new(method_str, EgPoint::new(BTN_MARGIN + 12, y + 32), dim).draw(d);
+            let _ = Text::new(method_str, EgPoint::new(mx + 12, y + 32), dim).draw(d);
             let _ = Text::with_alignment(
                 btn.name_str(),
                 EgPoint::new(W / 2, y + 35),
@@ -271,7 +346,7 @@ impl SmartHomeApp {
                 };
                 let _ = Text::with_alignment(
                     resp,
-                    EgPoint::new(W - BTN_MARGIN - 12, y + 33),
+                    EgPoint::new(mx + card_w - 12, y + 33),
                     MonoTextStyle::new(&FONT_8X13, resp_color),
                     Alignment::Right,
                 )
@@ -279,9 +354,19 @@ impl SmartHomeApp {
             }
         }
 
+        // Fixed header + footer masks so scrolling items never collide with rounded bezel text
+        let _ = Rectangle::new(EgPoint::zero(), Size::new(W as u32, 54))
+            .into_styled(PrimitiveStyle::with_fill(Rgb565::BLACK))
+            .draw(d);
+        let _ = Text::with_alignment("SMART HOME", EgPoint::new(W / 2, 38), title, Alignment::Center)
+            .draw(d);
+
+        let _ = Rectangle::new(EgPoint::new(0, H - 36), Size::new(W as u32, 36))
+            .into_styled(PrimitiveStyle::with_fill(Rgb565::BLACK))
+            .draw(d);
         let _ = Text::with_alignment(
-            "Tap button to send HTTP request",
-            EgPoint::new(W / 2, H - 16),
+            "Tap button to send HTTP",
+            EgPoint::new(W / 2, H - 18),
             dim,
             Alignment::Center,
         )

@@ -160,8 +160,8 @@ cargo build --release
 
 Release profile uses `opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `strip = true` (including full WiFi + BLE + coex + MP3 decoder + SD FAT32 + 5 games + T9 UI):
 
-* **Flashed ESP32-S3 app image**: ~**755 KB** (772,880 bytes, 4.7% of the 16 MB app partition)
-* **Stripped ELF on disk**: ~**955 KB**
+* **Flashed ESP32-S3 app image**: ~**775 KB** (794,144 bytes, 4.9% of the 16 MB app partition)
+* **Stripped ELF on disk**: ~**976 KB**
 
 *(Earlier v0.1 builds before BLE/coex and MP3 support were ~579 KB; without `strip = true` the raw ELF with debug info is ~1.2 MB.)*
 

@@ -153,8 +153,8 @@ impl Mp3Player {
             }
         }
 
-        // Volume row (y = 404..456): [VOL-] [VOL+]
-        if yi >= 400 && yi <= 462 {
+        // Volume row (y = 390..446): [VOL-] [VOL+]
+        if yi >= 386 && yi <= 452 {
             if xi < 170 {
                 self.volume_pct = self.volume_pct.saturating_sub(10);
                 self.dirty = true;
@@ -296,33 +296,33 @@ impl Mp3Player {
         let _ = Text::with_alignment(">>", EgPoint::new(336, btn_y + 36), white, Alignment::Center)
             .draw(d);
 
-        // Volume controls row
-        let vol_y = 404;
+        // Volume controls row (inset from rounded bottom corners)
+        let vol_y = 392;
         let _ = RoundedRectangle::with_equal_corners(
-            Rectangle::new(EgPoint::new(40, vol_y), Size::new(92, 44)),
+            Rectangle::new(EgPoint::new(56, vol_y), Size::new(92, 42)),
             Size::new(10, 10),
         )
         .into_styled(PrimitiveStyle::with_fill(Rgb565::new(5, 8, 8)))
         .draw(d);
-        let _ = Text::with_alignment("VOL-", EgPoint::new(86, vol_y + 29), white, Alignment::Center)
+        let _ = Text::with_alignment("VOL-", EgPoint::new(102, vol_y + 28), white, Alignment::Center)
             .draw(d);
 
         let mut vbuf = [0u8; 8];
         let vstr = fmt_vol(&mut vbuf, self.volume_pct);
-        let _ = Text::with_alignment(vstr, EgPoint::new(205, vol_y + 29), cyan, Alignment::Center)
+        let _ = Text::with_alignment(vstr, EgPoint::new(W / 2, vol_y + 28), cyan, Alignment::Center)
             .draw(d);
 
         let _ = RoundedRectangle::with_equal_corners(
-            Rectangle::new(EgPoint::new(278, vol_y), Size::new(92, 44)),
+            Rectangle::new(EgPoint::new(262, vol_y), Size::new(92, 42)),
             Size::new(10, 10),
         )
         .into_styled(PrimitiveStyle::with_fill(Rgb565::new(5, 8, 8)))
         .draw(d);
-        let _ = Text::with_alignment("VOL+", EgPoint::new(324, vol_y + 29), white, Alignment::Center)
+        let _ = Text::with_alignment("VOL+", EgPoint::new(308, vol_y + 28), white, Alignment::Center)
             .draw(d);
 
-        // Footer SD status
-        let _ = Text::with_alignment(self.sd_status, EgPoint::new(W / 2, H - 16), dim, Alignment::Center)
+        // Footer SD status (centered above bottom bezel curve)
+        let _ = Text::with_alignment(self.sd_status, EgPoint::new(W / 2, H - 28), dim, Alignment::Center)
             .draw(d);
     }
 }

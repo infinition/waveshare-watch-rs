@@ -4,11 +4,35 @@ use embedded_graphics::mono_font::ascii::FONT_10X20;
 use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
+use embedded_graphics::primitives::{Circle, PrimitiveStyle};
 use embedded_graphics::text::{Alignment, Text};
 
 use crate::board;
 
 const W: u16 = board::LCD_WIDTH;
+
+/// Draw watchOS-style 4-dot page indicator centered at the bottom safe zone.
+pub fn draw_page_dots<D: DrawTarget<Color = Rgb565>>(
+    d: &mut D,
+    active_idx: usize,
+) -> Result<(), D::Error> {
+    let cx = W as i32 / 2;
+    let y = 482;
+    let spacing = 16;
+    let start_x = cx - (3 * spacing) / 2;
+    for i in 0..4 {
+        let x = start_x + i as i32 * spacing;
+        let (r, color) = if i == active_idx {
+            (4, Rgb565::WHITE)
+        } else {
+            (3, Rgb565::new(6, 12, 6))
+        };
+        Circle::new(Point::new(x - r, y - r), (r * 2) as u32)
+            .into_styled(PrimitiveStyle::with_fill(color))
+            .draw(d)?;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -120,6 +144,7 @@ pub fn draw_sensors_page<D: DrawTarget<Color = Rgb565>>(
     let mut tbuf = [0u8; 10];
     let ts = fmt_temp(&mut tbuf, temp);
     Text::with_alignment(ts, Point::new(cx, 380), white, Alignment::Center).draw(display)?;
+    draw_page_dots(display, 1)?;
 
     Ok(())
 }
@@ -177,6 +202,7 @@ pub fn draw_system_page<D: DrawTarget<Color = Rgb565>>(
         let vs = fmt_batt_mv(&mut buf, batt_pct, batt_mv);
         Text::with_alignment(vs, Point::new(cx, 405), dim, Alignment::Center).draw(display)?;
     }
+    draw_page_dots(display, 2)?;
 
     Ok(())
 }

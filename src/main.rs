@@ -15,8 +15,8 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use embassy_executor::Spawner;
-use embassy_futures::select::select4;
-use embassy_time::{Duration, Instant, Timer};
+use embassy_futures::select::{select, select4, Either, Either4};
+use embassy_time::{with_timeout, Duration, Instant, Timer};
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::RgbColor;
 use embedded_hal_bus::i2c::RefCellDevice;
@@ -357,6 +357,8 @@ async fn main(spawner: Spawner) {
     let mut swiping = false;
     let mut swipe_dir: i32 = 0;
     let mut swipe_start_x: i32 = 0;
+    let mut swipe_last_offset: usize = 0;
+    let mut flappy_tap_latched = false;
     let mut last_interaction = Instant::now();
     // 3=bright, 2=dim, 1=AOD, 0=off (hardware light sleep)
     let mut screen_state: u8 = 3;
@@ -458,7 +460,8 @@ async fn main(spawner: Spawner) {
                 app_state,
                 AppState::Flappy | AppState::Maze | AppState::Tetris | AppState::Snake
             )
-            || (app_state == AppState::Launcher && launcher.is_animating());
+            || (app_state == AppState::Launcher && launcher.is_animating())
+            || (app_state == AppState::SmartHome && smarthome_app.is_animating());
         let target_mhz = if need_boost { 240 } else { user_cpu_mhz };
         if active_cpu_mhz != target_mhz {
             active_cpu_mhz = cpu_clock::set_cpu_mhz(target_mhz);
@@ -523,6 +526,13 @@ async fn main(spawner: Spawner) {
         let touch_held = touch_int.is_low();
         let boot_held = boot_button.is_low();
         let pwr_held = pwr_button.is_low();
+        let mut wake_touch_edge = false;
+
+        let fast_vsync_mode = screen_state >= 2
+            && (swiping
+                || matches!(app_state, AppState::Flappy | AppState::Maze)
+                || (app_state == AppState::Launcher && launcher.is_animating())
+                || (app_state == AppState::SmartHome && smarthome_app.is_animating()));
 
         if screen_state == 0
             && radio_idle
@@ -544,11 +554,13 @@ async fn main(spawner: Spawner) {
             let _ = touch_int.wakeup_enable(false, WakeEvent::LowLevel);
             let _ = boot_button.wakeup_enable(false, WakeEvent::LowLevel);
             let _ = pwr_button.wakeup_enable(false, WakeEvent::LowLevel);
-            // Restore CPU clock after waking from light sleep
             active_cpu_mhz = cpu_clock::set_cpu_mhz(user_cpu_mhz);
+        } else if fast_vsync_mode {
+            // Locked 60 Hz modes (Flappy, Maze, active page swipe, kinetic scroll) are paced
+            // directly by CO5300 TE VSync instead of adding a redundant 16 ms timer delay.
         } else {
             let tick = if touch_held || boot_held || pwr_held {
-                Duration::from_millis(16)
+                Duration::from_millis(14)
             } else if screen_state == 0 {
                 Duration::from_secs(10)
             } else if screen_state == 1 {
@@ -581,21 +593,28 @@ async fn main(spawner: Spawner) {
                             Duration::from_millis(500)
                         }
                     }
-                    AppState::Mp3Player | AppState::SmartHome => Duration::from_millis(250),
-                    // True 60 FPS target for Flappy & Maze, snappy 33 ms for Snake/Tetris/2048
+                    AppState::SmartHome => {
+                        if smarthome_app.is_animating() {
+                            Duration::from_millis(16)
+                        } else {
+                            Duration::from_millis(250)
+                        }
+                    }
+                    AppState::Mp3Player => Duration::from_millis(250),
                     AppState::Flappy | AppState::Maze => Duration::from_millis(16),
                     AppState::Snake | AppState::Tetris => Duration::from_millis(33),
                     AppState::Game2048 => Duration::from_millis(250),
                 }
             };
 
-            let _ = select4(
+            let wake = select4(
                 Timer::after(tick),
                 touch_int.wait_for_falling_edge(),
                 boot_button.wait_for_falling_edge(),
                 pwr_button.wait_for_falling_edge(),
             )
             .await;
+            wake_touch_edge = matches!(wake, Either4::Second(()));
         }
 
         let now = Instant::now();
@@ -697,14 +716,18 @@ async fn main(spawner: Spawner) {
         }
 
         // === 8. Touch Handling (single clean poll per iteration) ===
+        let mut live_touch: Option<TouchPoint> = None;
         let mut swipe_event = None;
         let mut tap_event = false;
         let int_low = touch_int.is_low();
-        let touch_active = screen_state >= 2 && (int_low || was_touching);
+        // Skip I2C touch reads inside Flappy so rapid taps use zero-latency GPIO38 INT directly
+        let touch_active =
+            screen_state >= 2 && app_state != AppState::Flappy && (int_low || was_touching);
         was_touching = int_low;
 
         if touch_active {
             if let Ok((point, event)) = touch.poll() {
+                live_touch = point;
                 if app_state == AppState::Watchface {
                     if let Some(tp) = point {
                         last_touch_x = tp.x;
@@ -716,10 +739,10 @@ async fn main(spawner: Spawner) {
                                 swipe_start_x = tp.x as i32;
                             } else {
                                 let dx = tp.x as i32 - swipe_start_x;
-                                if dx.unsigned_abs() > 28 {
+                                if dx.unsigned_abs() > 24 {
                                     swiping = true;
                                     swipe_dir = if dx < 0 { -1 } else { 1 };
-                                    // Boost to 240 MHz immediately for silky 60 FPS swipe
+                                    swipe_last_offset = 0;
                                     if active_cpu_mhz != 240 {
                                         active_cpu_mhz = cpu_clock::set_cpu_mhz(240);
                                     }
@@ -788,35 +811,53 @@ async fn main(spawner: Spawner) {
                             let offset = ((delta * swipe_dir).clamp(0, board::LCD_WIDTH as i32)
                                 as usize)
                                 & !1;
+                            swipe_last_offset = offset;
                             fb.compose_horizontal_swipe(
                                 &snap_current,
                                 &snap_target,
                                 swipe_dir,
                                 offset,
                             );
-                            fb.flush(&mut display);
+                            fb.flush_vsync_async(&mut display, &mut te_pin).await;
                         }
                     }
                     if let Some(swipe) = event {
                         swipe_start_x = 0;
                         if swiping {
                             swiping = false;
-                            let ok = matches!(
+                            let w = board::LCD_WIDTH as usize;
+                            // Commit if dragged past 25% of width OR flicked in the swipe direction
+                            let flick_ok = matches!(
                                 (&swipe.direction, swipe_dir),
                                 (SwipeDirection::Left, -1) | (SwipeDirection::Right, 1)
                             );
-                            if ok {
+                            let commit = swipe_last_offset >= w / 4 || flick_ok;
+                            // Smooth Apple-Watch ease-out slide completion animation at 60 FPS VSync
+                            let mut anim_off = swipe_last_offset;
+                            let goal = if commit { w } else { 0 };
+                            while anim_off != goal {
+                                let rem = anim_off.abs_diff(goal);
+                                let step = (rem / 3).max(18).min(rem);
+                                anim_off = if commit {
+                                    anim_off + step
+                                } else {
+                                    anim_off - step
+                                };
+                                fb.compose_horizontal_swipe(
+                                    &snap_current,
+                                    &snap_target,
+                                    swipe_dir,
+                                    anim_off,
+                                );
+                                fb.flush_vsync_async(&mut display, &mut te_pin).await;
+                            }
+                            if commit {
                                 current_page = if swipe_dir < 0 {
                                     current_page.next()
                                 } else {
                                     current_page.prev()
                                 };
-                                fb.buffer_mut().copy_from_slice(&snap_target);
-                                fb.flush(&mut display);
                                 page_dirty = false;
-                            } else {
-                                fb.buffer_mut().copy_from_slice(&snap_current);
-                                fb.flush(&mut display);
                             }
                         } else {
                             swipe_event = Some(swipe.direction);
@@ -1103,7 +1144,8 @@ async fn main(spawner: Spawner) {
             }
 
             AppState::Launcher => {
-                if let Some(new_state) = launcher.update(swipe_event, tap_event, last_touch_y) {
+                if let Some(new_state) = launcher.update(live_touch, dt_ms.max(1)) {
+                    launcher.reset_interaction();
                     app_state = new_state;
                     match app_state {
                         AppState::Snake => {
@@ -1122,6 +1164,7 @@ async fn main(spawner: Spawner) {
                             fb.flush(&mut display);
                         }
                         AppState::Flappy => {
+                            flappy_tap_latched = false;
                             flappy_game.setup();
                             flappy_game.render(&mut fb);
                             fb.flush(&mut display);
@@ -1149,8 +1192,12 @@ async fn main(spawner: Spawner) {
                 } else if launcher.take_dirty() {
                     launcher.render(&mut fb);
                     fb.flush_vsync_async(&mut display, &mut te_pin).await;
+                } else if launcher.is_animating() {
+                    // Finger held still during drag: yield briefly so we don't busy-spin
+                    Timer::after(Duration::from_millis(8)).await;
                 }
                 if boot_button.is_low() {
+                    launcher.reset_interaction();
                     app_state = AppState::Watchface;
                     watchface.force_redraw();
                     page_dirty = true;
@@ -1198,7 +1245,7 @@ async fn main(spawner: Spawner) {
                     dt_ms: dt_ms.max(1),
                 };
                 game_2048.update(&input);
-                if swipe_event.is_some() {
+                if swipe_event.is_some() || tap_event {
                     game_2048.render(&mut fb);
                     fb.flush_vsync_async(&mut display, &mut te_pin).await;
                 }
@@ -1230,7 +1277,10 @@ async fn main(spawner: Spawner) {
             }
 
             AppState::Flappy => {
-                let fake_touch = if touch_int.is_low() {
+                let touch_now = touch_int.is_low();
+                let latched = flappy_tap_latched || wake_touch_edge;
+                flappy_tap_latched = false;
+                let fake_touch = if touch_now {
                     Some(TouchPoint {
                         x: 200,
                         y: 250,
@@ -1241,15 +1291,42 @@ async fn main(spawner: Spawner) {
                 };
                 let input = AppInput {
                     touch: fake_touch,
-                    swipe: swipe_event,
-                    tap: tap_event,
+                    swipe: None,
+                    tap: latched,
                     accel,
                     dt_ms: dt_ms.max(1),
                 };
                 flappy_game.update(&input);
                 flappy_game.render(&mut fb);
-                fb.flush_vsync_async(&mut display, &mut te_pin).await;
+
+                // Wait for TE VSync at 60 Hz while latching any rapid tap falling edge
+                let vsync_deadline = Instant::now() + Duration::from_millis(18);
+                loop {
+                    let rem = vsync_deadline.saturating_duration_since(Instant::now());
+                    if rem.as_micros() == 0 {
+                        break;
+                    }
+                    if !flappy_tap_latched && touch_int.is_high() {
+                        match select(
+                            with_timeout(rem, te_pin.wait_for_rising_edge()),
+                            touch_int.wait_for_falling_edge(),
+                        )
+                        .await
+                        {
+                            Either::First(_) => break,
+                            Either::Second(()) => {
+                                flappy_tap_latched = true;
+                            }
+                        }
+                    } else {
+                        let _ = with_timeout(rem, te_pin.wait_for_rising_edge()).await;
+                        break;
+                    }
+                }
+                fb.flush(&mut display);
+
                 if boot_button.is_low() {
+                    flappy_tap_latched = false;
                     app_state = AppState::Launcher;
                     launcher.mark_dirty();
                     Timer::after(Duration::from_millis(200)).await;
@@ -1344,13 +1421,15 @@ async fn main(spawner: Spawner) {
             }
 
             AppState::SmartHome => {
-                smarthome_app.handle_input(swipe_event, tap_event, last_touch_y);
+                smarthome_app.update_touch(live_touch, dt_ms.max(1));
                 if let Some((idx, url, method)) = smarthome_app.take_pending_request() {
                     let _ = RADIO_CMD.try_send(RadioCmd::HttpRequest { idx, url, method });
                 }
                 if smarthome_app.take_dirty() {
                     smarthome_app.render(&mut fb);
                     fb.flush_vsync_async(&mut display, &mut te_pin).await;
+                } else if smarthome_app.is_animating() {
+                    Timer::after(Duration::from_millis(8)).await;
                 }
                 if boot_button.is_low() {
                     app_state = AppState::Launcher;

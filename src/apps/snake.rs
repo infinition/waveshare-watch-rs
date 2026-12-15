@@ -12,13 +12,13 @@ use embedded_graphics::text::{Alignment, Text};
 use crate::apps::{App, AppInput, AppResult};
 use crate::peripherals::touch::SwipeDirection;
 
-const GRID_SIZE: i32 = 20;
+const GRID_SIZE: i32 = 18;
 const GRID_W: i32 = 20;
 const GRID_H: i32 = 21;
-const OFFSET_X: i32 = 5;
-const OFFSET_Y: i32 = 60;
+const OFFSET_X: i32 = (410 - GRID_W * GRID_SIZE) / 2; // 25px margin for rounded corners
+const OFFSET_Y: i32 = 64; // 64..442px safe inside top/bottom rounded bezel
 const MAX_SNAKE_LEN: usize = 100;
-const GAME_SPEED_MS: u32 = 130;
+const GAME_SPEED_MS: u32 = 125;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Direction {
@@ -75,13 +75,15 @@ impl SnakeGame {
     pub fn stepped(&self) -> bool { self.did_step }
 
     fn handle_swipe(&mut self, dir: SwipeDirection) {
-        self.next_dir = match dir {
-            SwipeDirection::Up => Direction::Up,
-            SwipeDirection::Down => Direction::Down,
-            SwipeDirection::Left => Direction::Left,
-            SwipeDirection::Right => Direction::Right,
+        // Prevent accidental 180-degree instant reversal
+        let candidate = match dir {
+            SwipeDirection::Up if self.dir != Direction::Down => Direction::Up,
+            SwipeDirection::Down if self.dir != Direction::Up => Direction::Down,
+            SwipeDirection::Left if self.dir != Direction::Right => Direction::Left,
+            SwipeDirection::Right if self.dir != Direction::Left => Direction::Right,
             _ => self.next_dir,
         };
+        self.next_dir = candidate;
     }
 }
 
@@ -161,6 +163,14 @@ impl App for SnakeGame {
         let _ = Rectangle::new(EgPoint::zero(), Size::new(410, 502))
             .into_styled(PrimitiveStyle::with_fill(Rgb565::BLACK))
             .draw(d);
+
+        // Subtle playfield frame inside rounded-corner safe area
+        let _ = Rectangle::new(
+            EgPoint::new(OFFSET_X - 2, OFFSET_Y - 2),
+            Size::new((GRID_W * GRID_SIZE + 4) as u32, (GRID_H * GRID_SIZE + 4) as u32),
+        )
+        .into_styled(PrimitiveStyle::with_stroke(Rgb565::new(4, 10, 6), 2))
+        .draw(d);
 
         // Food (red circle)
         let fx = OFFSET_X + self.food.x * GRID_SIZE + GRID_SIZE / 2;

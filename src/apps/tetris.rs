@@ -16,11 +16,11 @@ use crate::peripherals::touch::SwipeDirection;
 
 const GW: usize = 12;
 const GH: usize = 16;
-const BLOCK: i32 = 30;
+const BLOCK: i32 = 26;
 const SCREEN_W: i32 = 410;
 const SCREEN_H: i32 = 502;
-const OX: i32 = (SCREEN_W - GW as i32 * BLOCK) / 2; // 25px each side
-const OY: i32 = 20;
+const OX: i32 = (SCREEN_W - GW as i32 * BLOCK) / 2; // 49px margin each side for rounded bezel
+const OY: i32 = 48; // 48..464px completely clear of rounded corners
 const DROP_MS: u32 = 700;
 const GYRO_MOVE_MS: u32 = 150; // gyro moves piece every 150ms
 const GYRO_THRESHOLD: f32 = 0.3; // tilt threshold in g
@@ -284,17 +284,14 @@ impl App for TetrisGame {
             }}
         }
 
-        // Score + Lines (in side margins)
+        // Centered top HUD (completely clear of top rounded corners)
         let white = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
         let dim = MonoTextStyle::new(&FONT_10X20, Rgb565::CSS_GRAY);
 
-        let mut buf = [0u8; 8];
-        let s = fmt_num(&mut buf, self.score);
-        let _ = Text::with_alignment(s, EgPoint::new(SCREEN_W / 2, SCREEN_H - 10), white, Alignment::Center).draw(d);
-
-        let mut lbuf = [0u8; 8];
-        let ls = fmt_num(&mut lbuf, self.lines);
-        let _ = Text::new(ls, EgPoint::new(4, 20), dim).draw(d);
+        let mut buf = [0u8; 20];
+        let hud = fmt_hud(&mut buf, self.score, self.lines);
+        let _ = Text::with_alignment(hud, EgPoint::new(SCREEN_W / 2, 34), white, Alignment::Center)
+            .draw(d);
 
         if self.game_over {
             // Dark overlay
@@ -308,12 +305,19 @@ impl App for TetrisGame {
     }
 }
 
-fn fmt_num<'a>(buf: &'a mut [u8; 8], val: u32) -> &'a str {
+fn push_num(buf: &mut [u8], p: &mut usize, val: u32) {
+    if val >= 10000 { buf[*p] = b'0' + (val / 10000 % 10) as u8; *p += 1; }
+    if val >= 1000 { buf[*p] = b'0' + (val / 1000 % 10) as u8; *p += 1; }
+    if val >= 100 { buf[*p] = b'0' + (val / 100 % 10) as u8; *p += 1; }
+    if val >= 10 { buf[*p] = b'0' + (val / 10 % 10) as u8; *p += 1; }
+    buf[*p] = b'0' + (val % 10) as u8; *p += 1;
+}
+
+fn fmt_hud<'a>(buf: &'a mut [u8; 20], score: u32, lines: u32) -> &'a str {
     let mut p = 0;
-    if val >= 10000 { buf[p] = b'0' + (val / 10000 % 10) as u8; p += 1; }
-    if val >= 1000 { buf[p] = b'0' + (val / 1000 % 10) as u8; p += 1; }
-    if val >= 100 { buf[p] = b'0' + (val / 100 % 10) as u8; p += 1; }
-    if val >= 10 { buf[p] = b'0' + (val / 10 % 10) as u8; p += 1; }
-    buf[p] = b'0' + (val % 10) as u8; p += 1;
-    core::str::from_utf8(&buf[..p]).unwrap_or("0")
+    for &b in b"S:" { buf[p] = b; p += 1; }
+    push_num(buf, &mut p, score);
+    for &b in b"  L:" { buf[p] = b; p += 1; }
+    push_num(buf, &mut p, lines);
+    core::str::from_utf8(&buf[..p]).unwrap_or("S:0 L:0")
 }

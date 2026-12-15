@@ -53,11 +53,11 @@ const CPU_BTN_Y: i32 = 327;
 const CPU_BTN_W: i32 = 72;
 const CPU_BTN_H: i32 = 28;
 
-// Apps button geometry (bottom center, replaces "100% Rust" footer)
+// Apps button geometry (bottom center, clear of page dots and rounded bottom corners)
 const APPS_BTN_X: i32 = 130;
-const APPS_BTN_Y: i32 = 450;
-const APPS_BTN_W: i32 = 140;
-const APPS_BTN_H: i32 = 32;
+const APPS_BTN_Y: i32 = 434;
+const APPS_BTN_W: i32 = 150;
+const APPS_BTN_H: i32 = 34;
 
 #[derive(Clone, Copy, Debug)]
 pub struct FlushRegion {
@@ -560,14 +560,12 @@ impl WatchFace {
                 .into_styled(PrimitiveStyle::with_fill(Rgb565::BLACK))
                 .draw(d)?;
 
-            // Status icons top-left (inside rounded area)
-            // WiFi icon: 3 arcs + dot (pixel-drawn)
+            // Status icons top-left (inset cleanly inside the rounded AMOLED corner)
             if self.wifi_connected {
-                Self::draw_wifi_icon(d, 72, 10, Rgb565::GREEN)?;
+                Self::draw_wifi_icon(d, 94, 20, Rgb565::GREEN)?;
             }
-            // BLE icon: rune-style "B" shape
             if self.ble_on {
-                Self::draw_ble_icon(d, 96, 10, Rgb565::new(0, 16, 31))?;
+                Self::draw_ble_icon(d, 118, 20, Rgb565::new(0, 16, 31))?;
             }
 
             // === BLE toggle (above WiFi) ===
@@ -608,8 +606,9 @@ impl WatchFace {
                 Text::with_alignment("TAP FOR GYRO", Point::new(GYRO_CX, GYRO_CY + GYRO_R + 20), dim, Alignment::Center).draw(d)?;
             }
 
-            // Apps button (bottom center)
+            // Apps button (bottom center) + page indicator dots
             Self::draw_apps_button(d)?;
+            crate::ui::pages::draw_page_dots(d, 0)?;
 
             self.full_redraw = false;
             self.time_changed = false;

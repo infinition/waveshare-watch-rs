@@ -91,17 +91,18 @@ impl App for FlappyGame {
         self.jump_cooldown = self.jump_cooldown.saturating_sub(input.dt_ms);
 
         if self.game_over {
-            if (touching && !self.was_touching) || input.tap {
+            if input.tap || (touching && !self.was_touching) {
                 self.setup();
             }
             self.was_touching = touching;
             return AppResult::Continue;
         }
 
-        // Trigger flap on touch edge (or after cooldown if held)
-        if touching && (!self.was_touching || self.jump_cooldown == 0) {
+        // Instant flap on every rapid tap or touch-down edge (only 25 ms anti-bounce)
+        let fresh_tap = input.tap || (touching && !self.was_touching);
+        if fresh_tap && self.jump_cooldown == 0 {
             self.bird_vel = JUMP_VEL;
-            self.jump_cooldown = 150;
+            self.jump_cooldown = 25;
         }
         self.was_touching = touching;
 

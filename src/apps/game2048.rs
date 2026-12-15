@@ -13,10 +13,10 @@ use crate::apps::{App, AppInput, AppResult};
 use crate::peripherals::touch::SwipeDirection;
 
 const GRID: usize = 4;
-const CELL_SIZE: i32 = 90;
+const CELL_SIZE: i32 = 82;
 const GAP: i32 = 8;
-const BOARD_X: i32 = (410 - GRID as i32 * CELL_SIZE - (GRID as i32 - 1) * GAP) / 2;
-const BOARD_Y: i32 = 70;
+const BOARD_X: i32 = (410 - GRID as i32 * CELL_SIZE - (GRID as i32 - 1) * GAP) / 2; // 29px margin
+const BOARD_Y: i32 = 82; // 82..434px safe inside rounded bezel
 
 pub struct Game2048 {
     tiles: [[u16; GRID]; GRID],
@@ -135,7 +135,28 @@ impl Game2048 {
             }
             _ => {}
         }
-        if self.moved { self.spawn_tile(); }
+        if self.moved {
+            self.spawn_tile();
+            self.game_over = !self.can_move();
+        }
+    }
+
+    fn can_move(&self) -> bool {
+        for r in 0..GRID {
+            for c in 0..GRID {
+                let v = self.tiles[r][c];
+                if v == 0 {
+                    return true;
+                }
+                if r + 1 < GRID && self.tiles[r + 1][c] == v {
+                    return true;
+                }
+                if c + 1 < GRID && self.tiles[r][c + 1] == v {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn tile_color(val: u16) -> Rgb565 {
@@ -167,10 +188,14 @@ impl App for Game2048 {
     }
 
     fn update(&mut self, input: &AppInput) -> AppResult {
-        if let Some(swipe) = input.swipe {
-            if !self.game_over {
-                self.do_move(swipe);
+        if self.game_over {
+            if input.tap {
+                self.setup();
             }
+            return AppResult::Continue;
+        }
+        if let Some(swipe) = input.swipe {
+            self.do_move(swipe);
         }
         AppResult::Continue
     }
@@ -206,6 +231,26 @@ impl App for Game2048 {
                         MonoTextStyle::new(&FONT_10X20, txt_color), Alignment::Center).draw(d);
                 }
             }
+        }
+
+        if self.game_over {
+            let _ = Rectangle::new(EgPoint::new(55, 200), Size::new(300, 96))
+                .into_styled(PrimitiveStyle::with_fill(Rgb565::BLACK))
+                .draw(d);
+            let _ = Text::with_alignment(
+                "GAME OVER",
+                EgPoint::new(205, 236),
+                MonoTextStyle::new(&FONT_10X20, Rgb565::RED),
+                Alignment::Center,
+            )
+            .draw(d);
+            let _ = Text::with_alignment(
+                "TAP TO RETRY",
+                EgPoint::new(205, 272),
+                MonoTextStyle::new(&FONT_10X20, Rgb565::CSS_GRAY),
+                Alignment::Center,
+            )
+            .draw(d);
         }
     }
 }

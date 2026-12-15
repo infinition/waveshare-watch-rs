@@ -13,9 +13,9 @@ use crate::apps::{App, AppInput, AppResult};
 
 const ROWS: usize = 12;
 const COLS: usize = 10;
-const CELL: i32 = 40;
-const OX: i32 = (410 - COLS as i32 * CELL) / 2;
-const OY: i32 = (502 - ROWS as i32 * CELL) / 2;
+const CELL: i32 = 34;
+const OX: i32 = (410 - COLS as i32 * CELL) / 2; // 35px safe margin
+const OY: i32 = (502 - ROWS as i32 * CELL) / 2; // 47..455px safe inside rounded bezel
 
 // 0=empty, 1=wall, 2=start, 3=goal
 static MAZE: [[u8; COLS]; ROWS] = [
@@ -78,7 +78,12 @@ impl App for MazeGame {
     }
 
     fn update(&mut self, input: &AppInput) -> AppResult {
-        if self.won { return AppResult::Continue; }
+        if self.won {
+            if input.tap {
+                self.setup();
+            }
+            return AppResult::Continue;
+        }
 
         let (ax, ay, _) = input.accel;
         // Map accelerometer to velocity (inverted for correct watch orientation)
@@ -143,8 +148,23 @@ impl App for MazeGame {
             .into_styled(PrimitiveStyle::with_fill(Rgb565::WHITE)).draw(d);
 
         if self.won {
-            let _ = Text::with_alignment("YOU WIN!", EgPoint::new(205, 30),
-                MonoTextStyle::new(&FONT_10X20, Rgb565::GREEN), Alignment::Center).draw(d);
+            let _ = Rectangle::new(EgPoint::new(65, 200), Size::new(280, 92))
+                .into_styled(PrimitiveStyle::with_fill(Rgb565::BLACK))
+                .draw(d);
+            let _ = Text::with_alignment(
+                "YOU WIN!",
+                EgPoint::new(205, 236),
+                MonoTextStyle::new(&FONT_10X20, Rgb565::GREEN),
+                Alignment::Center,
+            )
+            .draw(d);
+            let _ = Text::with_alignment(
+                "TAP TO RETRY",
+                EgPoint::new(205, 270),
+                MonoTextStyle::new(&FONT_10X20, Rgb565::CSS_GRAY),
+                Alignment::Center,
+            )
+            .draw(d);
         }
     }
 }

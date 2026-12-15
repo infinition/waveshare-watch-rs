@@ -11,13 +11,13 @@ use embedded_graphics::text::{Alignment, Text};
 
 const KEYS_COLS: usize = 3;
 const KEYS_ROWS: usize = 4;
-const KEY_W: i32 = 122;
-const KEY_H: i32 = 50;
+const KEY_W: i32 = 112;
+const KEY_H: i32 = 44;
 const KEY_GAP: i32 = 6;
 const KB_X: i32 = (410 - KEYS_COLS as i32 * KEY_W - (KEYS_COLS as i32 - 1) * KEY_GAP) / 2;
-const BAR_Y: i32 = 172;
-const CANDIDATE_Y: i32 = 216;
-const KB_Y: i32 = 244;
+const BAR_Y: i32 = 170;
+const CANDIDATE_Y: i32 = 212;
+const KB_Y: i32 = 238;
 const COMMIT_MS: u32 = 650;
 const FLASH_MS: u32 = 110;
 
@@ -510,13 +510,20 @@ impl T9Keyboard {
                 .draw(d);
         }
 
-        // 4x3 keypad buttons
+        // 4x3 keypad buttons (bottom corner keys slightly inset to clear rounded AMOLED bezel)
         let normal = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
         for row in 0..KEYS_ROWS {
             for col in 0..KEYS_COLS {
                 let idx = row * KEYS_COLS + col;
-                let x = KB_X + col as i32 * (KEY_W + KEY_GAP);
+                let mut x = KB_X + col as i32 * (KEY_W + KEY_GAP);
                 let y = KB_Y + row as i32 * (KEY_H + KEY_GAP);
+                let mut w = KEY_W;
+                if row == 3 && col == 0 {
+                    x += 12;
+                    w -= 12;
+                } else if row == 3 && col == 2 {
+                    w -= 12;
+                }
 
                 let bg = if idx as i8 == self.flash_key {
                     Rgb565::new(6, 24, 28) // crisp tap flash
@@ -531,7 +538,7 @@ impl T9Keyboard {
                 };
 
                 let _ = RoundedRectangle::with_equal_corners(
-                    Rectangle::new(Point::new(x, y), Size::new(KEY_W as u32, KEY_H as u32)),
+                    Rectangle::new(Point::new(x, y), Size::new(w as u32, KEY_H as u32)),
                     Size::new(8, 8),
                 )
                 .into_styled(PrimitiveStyle::with_fill(bg))
@@ -545,7 +552,7 @@ impl T9Keyboard {
                 };
                 let _ = Text::with_alignment(
                     label,
-                    Point::new(x + KEY_W / 2, y + KEY_H / 2 + 6),
+                    Point::new(x + w / 2, y + KEY_H / 2 + 6),
                     normal,
                     Alignment::Center,
                 )

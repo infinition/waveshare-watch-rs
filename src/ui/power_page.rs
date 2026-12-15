@@ -32,9 +32,9 @@ pub fn draw_power_page<D: DrawTarget<Color = Rgb565>>(
     Text::with_alignment("POWER MONITOR", Point::new(cx, 38), title, Alignment::Center).draw(d)?;
     Text::with_alignment("estimated draw", Point::new(cx, 58), label, Alignment::Center).draw(d)?;
 
-    let mut y = 98;
-    let left_x = 30;
-    let right_x = W - 30;
+    let mut y = 96;
+    let left_x = 34;
+    let right_x = W - 34;
     let row_h = 22;
 
     // CPU
@@ -157,11 +157,11 @@ pub fn draw_power_page<D: DrawTarget<Color = Rgb565>>(
     let b_s = fmt_batt(&mut b_buf, stats.battery_present, stats.battery_mv, stats.battery_pct, stats.charging);
     Text::with_alignment(b_s, Point::new(right_x, y), value, Alignment::Right).draw(d)?;
 
-    // Reboot button
-    let rbt_x: i32 = cx - 50;
-    let rbt_y: i32 = H - 60;
-    let rbt_w: i32 = 100;
-    let rbt_h: i32 = 32;
+    // Reboot button (safely clear of rounded bottom corners and page dots)
+    let rbt_x: i32 = cx - 56;
+    let rbt_y: i32 = H - 72;
+    let rbt_w: i32 = 112;
+    let rbt_h: i32 = 34;
     RoundedRectangle::with_equal_corners(
         Rectangle::new(Point::new(rbt_x, rbt_y), Size::new(rbt_w as u32, rbt_h as u32)),
         Size::new(10, 10),
@@ -169,21 +169,20 @@ pub fn draw_power_page<D: DrawTarget<Color = Rgb565>>(
     .into_styled(PrimitiveStyle::with_fill(Rgb565::new(20, 4, 0)))
     .draw(d)?;
     let rbt_ts = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
-    Text::with_alignment("REBOOT", Point::new(cx, rbt_y + 22), rbt_ts, Alignment::Center).draw(d)?;
+    Text::with_alignment("REBOOT", Point::new(cx, rbt_y + 23), rbt_ts, Alignment::Center).draw(d)?;
 
-    let hint = MonoTextStyle::new(&FONT_8X13, Rgb565::CSS_DARK_GRAY);
-    Text::with_alignment("[swipe] next page", Point::new(cx, H - 18), hint, Alignment::Center).draw(d)?;
+    crate::ui::pages::draw_page_dots(d, 3)?;
 
     Ok(())
 }
 
 pub fn is_reboot_zone(x: u16, y: u16) -> bool {
     let cx = W / 2;
-    let rbt_x = cx - 50;
-    let rbt_y = H - 60;
+    let rbt_x = cx - 56;
+    let rbt_y = H - 72;
     let xi = x as i32;
     let yi = y as i32;
-    xi >= rbt_x - 8 && xi <= rbt_x + 100 + 8 && yi >= rbt_y - 8 && yi <= rbt_y + 32 + 8
+    xi >= rbt_x - 8 && xi <= rbt_x + 112 + 8 && yi >= rbt_y - 8 && yi <= rbt_y + 34 + 8
 }
 
 fn yellow_inline() -> MonoTextStyle<'static, Rgb565> {
