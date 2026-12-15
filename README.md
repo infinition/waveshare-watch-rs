@@ -13,6 +13,16 @@
 
 100% Rust `no_std` smartwatch firmware for the **Waveshare ESP32-S3-Touch-AMOLED-2.06**.
 
+<div align="center">
+<img src="docs/screenshots/watchface.png" alt="Minimalist AMOLED watchface" width="160">
+<img src="docs/screenshots/control_center.png" alt="iOS-style pull-down Control Center" width="160">
+<img src="docs/screenshots/launcher.png" alt="Kinetic App Launcher" width="160">
+<img src="docs/screenshots/mp3_player.png" alt="SD card MP3 Player" width="160">
+<img src="docs/screenshots/game_2048.png" alt="2048 mini-game" width="160">
+</div>
+
+<p align="center"><i>Real captures from the 410x502 AMOLED framebuffer: minimalist watchface, iOS pull-down Control Center, kinetic launcher, SD card MP3 player, and 2048.</i></p>
+
 Complete conversion of the original C/C++ project (ESP-IDF + Arduino GFX + LVGL) to a single-binary Rust codebase relying on `esp-hal` 1.0, `esp-rtos`, Embassy, and custom drivers for each peripheral on the board.
 
 The firmware drives the 410x502 QSPI AMOLED display at 80 MHz DMA with big-endian RGB565 framebuffering, async Tearing Effect VSync, partial dirty-rect updates, live DVFS (80/160/240 MHz), hardware ESP32-S3 Light Sleep on battery, lazy WiFi and BLE radio management (0 mA PHY draw when disabled), DNS + fallback NTP time sync, AXP2101 fuel gauge and battery detection, on-demand ES8311 I2S audio with direct GDMA circular-ring SD card MP3 playback (`nanomp3`) and soft UI/game sound effects, continuous FT3168 touch tracking, an iOS-style pull-down Control Center with Silent Mode and volume/brightness sliders, QMI8658 IMU, PCF85063A RTC, a kinetic-scrolling launcher with 5 mini-games, a 4-mode T9 keyboard for WiFi settings, a Smart Home HTTP controller, and a 4-level sleep/wake state machine with Always-On Display.
