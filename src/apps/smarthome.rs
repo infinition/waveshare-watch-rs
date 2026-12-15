@@ -218,13 +218,15 @@ impl SmartHomeApp {
                     }
                     if dy != 0 {
                         let factor = if self.scroll_y < 0.0 || self.scroll_y > max_s {
-                            0.35
+                            0.38
                         } else {
                             1.0
                         };
-                        self.scroll_y = (self.scroll_y - dy as f32 * factor).clamp(-60.0, max_s + 60.0);
-                        self.vel_y = (self.vel_y * 0.45 + (-(dy as f32) / dt) * 0.55).clamp(-40.0, 40.0);
+                        self.scroll_y = (self.scroll_y - dy as f32 * factor).clamp(-75.0, max_s + 75.0);
+                        self.vel_y = (self.vel_y * 0.40 + (-(dy as f32) / dt) * 0.60).clamp(-52.0, 52.0);
                         self.dirty = true;
+                    } else {
+                        self.vel_y *= 0.55;
                     }
                     self.last_y = y;
                 }
@@ -248,23 +250,23 @@ impl SmartHomeApp {
 
                 let prev = self.scroll_y;
                 if self.scroll_y < 0.0 {
-                    self.vel_y *= 0.65;
-                    self.scroll_y *= 0.72;
-                    if self.scroll_y > -0.5 {
+                    self.vel_y *= 0.60;
+                    self.scroll_y *= 0.78;
+                    if self.scroll_y > -0.4 {
                         self.scroll_y = 0.0;
                         self.vel_y = 0.0;
                     }
                 } else if self.scroll_y > max_s {
-                    self.vel_y *= 0.65;
+                    self.vel_y *= 0.60;
                     let over = self.scroll_y - max_s;
-                    self.scroll_y = max_s + over * 0.72;
-                    if over < 0.5 {
+                    self.scroll_y = max_s + over * 0.78;
+                    if over < 0.4 {
                         self.scroll_y = max_s;
                         self.vel_y = 0.0;
                     }
-                } else if self.vel_y.abs() > 0.35 {
+                } else if self.vel_y.abs() > 0.25 {
                     self.scroll_y += self.vel_y * dt;
-                    self.vel_y *= 0.90;
+                    self.vel_y *= 0.945;
                 } else {
                     self.vel_y = 0.0;
                 }

@@ -24,11 +24,25 @@ pub struct Game2048 {
     game_over: bool,
     rng: u32,
     moved: bool,
+    drag_active: bool,
+    drag_start_x: i32,
+    drag_start_y: i32,
+    drag_fired: bool,
 }
 
 impl Game2048 {
     pub fn new() -> Self {
-        let mut g = Self { tiles: [[0; GRID]; GRID], score: 0, game_over: false, rng: 54321, moved: false };
+        let mut g = Self {
+            tiles: [[0; GRID]; GRID],
+            score: 0,
+            game_over: false,
+            rng: 54321,
+            moved: false,
+            drag_active: false,
+            drag_start_x: 0,
+            drag_start_y: 0,
+            drag_fired: false,
+        };
         g.spawn_tile();
         g.spawn_tile();
         g
@@ -187,19 +201,56 @@ impl App for Game2048 {
         self.tiles = [[0; GRID]; GRID];
         self.score = 0;
         self.game_over = false;
+        self.moved = false;
+        self.drag_active = false;
+        self.drag_fired = false;
         self.spawn_tile();
         self.spawn_tile();
     }
 
     fn update(&mut self, input: &AppInput) -> AppResult {
+        self.moved = false;
         if self.game_over {
             if input.tap {
                 self.setup();
+                self.moved = true;
             }
             return AppResult::Continue;
         }
-        if let Some(swipe) = input.swipe {
-            self.do_move(swipe);
+        // Trigger 2048 slide immediately as soon as finger drags >= 26 px (no lift wait!)
+        if let Some(tp) = input.touch {
+            let x = tp.x as i32;
+            let y = tp.y as i32;
+            if !self.drag_active {
+                self.drag_active = true;
+                self.drag_start_x = x;
+                self.drag_start_y = y;
+                self.drag_fired = false;
+            } else if !self.drag_fired {
+                let dx = x - self.drag_start_x;
+                let dy = y - self.drag_start_y;
+                if dx.abs() >= 26 || dy.abs() >= 26 {
+                    let dir = if dx.abs() >= dy.abs() {
+                        if dx > 0 { SwipeDirection::Right } else { SwipeDirection::Left }
+                    } else if dy > 0 {
+                        SwipeDirection::Down
+                    } else {
+                        SwipeDirection::Up
+                    };
+                    self.do_move(dir);
+                    self.drag_fired = true;
+                }
+            }
+        } else {
+            if !self.drag_fired {
+                if let Some(swipe) = input.swipe {
+                    if swipe != SwipeDirection::Tap {
+                        self.do_move(swipe);
+                    }
+                }
+            }
+            self.drag_active = false;
+            self.drag_fired = false;
         }
         AppResult::Continue
     }

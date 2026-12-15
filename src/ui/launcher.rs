@@ -152,18 +152,21 @@ impl Launcher {
                     }
 
                     if dy != 0 {
-                        // Rubber-band resistance past ends
+                        // Smooth watchOS rubber-band resistance past ends
                         let factor = if self.scroll_y < 0.0 || self.scroll_y > max_s {
-                            0.35
+                            0.38
                         } else {
                             1.0
                         };
                         let delta = -(dy as f32) * factor;
-                        self.scroll_y = (self.scroll_y + delta).clamp(-85.0, max_s + 85.0);
-                        // Exponentially smoothed velocity for natural flick momentum
+                        self.scroll_y = (self.scroll_y + delta).clamp(-90.0, max_s + 90.0);
+                        // Exponentially smoothed velocity for crisp flick momentum
                         let inst_vel = (-(dy as f32)) / dt;
-                        self.vel_y = (self.vel_y * 0.45 + inst_vel * 0.55).clamp(-45.0, 45.0);
+                        self.vel_y = (self.vel_y * 0.40 + inst_vel * 0.60).clamp(-56.0, 56.0);
                         self.dirty = true;
+                    } else {
+                        // Holding finger still kills residual velocity so lift doesn't flick unexpectedly
+                        self.vel_y *= 0.55;
                     }
                     self.last_x = x;
                     self.last_y = y;
@@ -196,39 +199,39 @@ impl Launcher {
                     }
                 }
 
-                // Kinetic inertia glide + rubber-band spring back
+                // Kinetic inertia glide + rubber-band spring back (watchOS/iOS tuning)
                 let prev = self.scroll_y;
                 if self.scroll_y < 0.0 {
-                    self.vel_y *= 0.65;
-                    self.scroll_y *= 0.72;
-                    if self.scroll_y > -0.5 {
+                    self.vel_y *= 0.60;
+                    self.scroll_y *= 0.78;
+                    if self.scroll_y > -0.4 {
                         self.scroll_y = 0.0;
                         self.vel_y = 0.0;
                     }
                 } else if self.scroll_y > max_s {
-                    self.vel_y *= 0.65;
+                    self.vel_y *= 0.60;
                     let over = self.scroll_y - max_s;
-                    self.scroll_y = max_s + over * 0.72;
-                    if over < 0.5 {
+                    self.scroll_y = max_s + over * 0.78;
+                    if over < 0.4 {
                         self.scroll_y = max_s;
                         self.vel_y = 0.0;
                     }
-                } else if self.vel_y.abs() > 0.35 {
+                } else if self.vel_y.abs() > 0.25 {
                     self.scroll_y += self.vel_y * dt;
-                    // Smooth iOS-like friction
-                    self.vel_y *= 0.90;
-                    if self.scroll_y < -40.0 {
-                        self.scroll_y = -40.0;
+                    // Silky iOS deceleration curve
+                    self.vel_y *= 0.945;
+                    if self.scroll_y < -48.0 {
+                        self.scroll_y = -48.0;
                         self.vel_y = 0.0;
-                    } else if self.scroll_y > max_s + 40.0 {
-                        self.scroll_y = max_s + 40.0;
+                    } else if self.scroll_y > max_s + 48.0 {
+                        self.scroll_y = max_s + 48.0;
                         self.vel_y = 0.0;
                     }
                 } else {
                     self.vel_y = 0.0;
                 }
 
-                if (self.scroll_y - prev).abs() > 0.25 {
+                if (self.scroll_y - prev).abs() > 0.2 {
                     self.dirty = true;
                 }
             }

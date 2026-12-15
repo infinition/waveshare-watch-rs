@@ -482,10 +482,10 @@ async fn main(spawner: Spawner) {
             || mp3_playing
             || matches!(
                 app_state,
-                AppState::Flappy | AppState::Maze | AppState::Tetris | AppState::Snake
+                AppState::Flappy | AppState::Maze | AppState::Tetris | AppState::Snake | AppState::Game2048
             )
-            || (app_state == AppState::Launcher && launcher.is_animating())
-            || (app_state == AppState::SmartHome && smarthome_app.is_animating());
+            || (app_state == AppState::Launcher && (launcher.is_animating() || was_touching))
+            || (app_state == AppState::SmartHome && (smarthome_app.is_animating() || was_touching));
         let target_mhz = if need_boost { 240 } else { user_cpu_mhz };
         if active_cpu_mhz != target_mhz {
             active_cpu_mhz = cpu_clock::set_cpu_mhz(target_mhz);
@@ -566,8 +566,8 @@ async fn main(spawner: Spawner) {
             && (swiping
                 || cc_dragging
                 || matches!(app_state, AppState::Flappy | AppState::Maze)
-                || (app_state == AppState::Launcher && launcher.is_animating())
-                || (app_state == AppState::SmartHome && smarthome_app.is_animating()));
+                || (app_state == AppState::Launcher && (launcher.is_animating() || was_touching))
+                || (app_state == AppState::SmartHome && (smarthome_app.is_animating() || was_touching)));
 
         if screen_state == 0
             && radio_idle
@@ -597,8 +597,8 @@ async fn main(spawner: Spawner) {
             // Locked 60 Hz modes (Flappy, Maze, active page swipe, drawer drag, kinetic scroll)
             // are paced directly by CO5300 TE VSync instead of adding a redundant timer delay.
         } else {
-            let mut tick = if touch_held || boot_held || pwr_held {
-                Duration::from_millis(14)
+            let mut tick = if touch_held || was_touching || boot_held || pwr_held {
+                Duration::from_millis(10)
             } else if screen_state <= 1 {
                 Duration::from_secs(10)
             } else if cc_open {
@@ -633,9 +633,10 @@ async fn main(spawner: Spawner) {
                         }
                     }
                     AppState::Mp3Player => Duration::from_millis(250),
-                    AppState::Flappy | AppState::Maze | AppState::Snake => Duration::from_millis(16),
-                    AppState::Tetris => Duration::from_millis(24),
-                    AppState::Game2048 => Duration::from_millis(250),
+                    AppState::Flappy | AppState::Maze | AppState::Snake | AppState::Tetris => {
+                        Duration::from_millis(16)
+                    }
+                    AppState::Game2048 => Duration::from_millis(120),
                 }
             };
             // While an async SFX chunk is draining in GDMA, poll at 20 ms so it zeroes cleanly
@@ -769,14 +770,16 @@ async fn main(spawner: Spawner) {
         let mut swipe_event = None;
         let mut tap_event = false;
         let int_low = touch_int.is_low();
-        // Skip I2C touch reads inside Flappy so rapid taps use zero-latency GPIO38 INT directly
+        // Skip I2C touch reads inside Flappy so rapid taps use zero-latency GPIO38 INT directly.
+        // Keep polling while `was_touching` is true (finger still down according to FT3168),
+        // because FT3168 GPIO38 INT pulses rather than staying continuously low during slow drags.
         let touch_active =
             screen_state >= 2 && app_state != AppState::Flappy && (int_low || was_touching);
-        was_touching = int_low;
 
         if touch_active {
             if let Ok((point, event)) = touch.poll() {
                 live_touch = point;
+                was_touching = point.is_some();
                 if app_state == AppState::Watchface {
                     if let Some(tp) = point {
                         last_touch_x = tp.x;
@@ -1042,7 +1045,11 @@ async fn main(spawner: Spawner) {
                         tap_event = swipe.direction == SwipeDirection::Tap;
                     }
                 }
+            } else {
+                was_touching = int_low;
             }
+        } else if app_state == AppState::Flappy {
+            was_touching = int_low;
         }
 
         // === 9. Screen Sleep / Wake State Machine ===
@@ -1488,7 +1495,7 @@ async fn main(spawner: Spawner) {
                 } else if launcher.take_dirty() {
                     launcher.render(&mut fb);
                     fb.flush_vsync_async(&mut display, &mut te_pin).await;
-                } else if launcher.is_animating() {
+                } else if launcher.is_animating() || was_touching {
                     Timer::after(Duration::from_millis(8)).await;
                 }
                 if boot_button.is_low() {
@@ -1540,14 +1547,14 @@ async fn main(spawner: Spawner) {
                 let prev_score = game_2048.score();
                 let prev_over = game_2048.is_game_over();
                 let input = AppInput {
-                    touch: None,
+                    touch: live_touch,
                     swipe: swipe_event,
                     tap: tap_event,
                     accel,
                     dt_ms: dt_ms.max(1),
                 };
                 game_2048.update(&input);
-                if swipe_event.is_some() || tap_event {
+                if game_2048.did_move() || swipe_event.is_some() || tap_event {
                     game_2048.render(&mut fb);
                     fb.flush_vsync_async(&mut display, &mut te_pin).await;
                     if game_2048.is_game_over() && !prev_over {
@@ -1570,21 +1577,21 @@ async fn main(spawner: Spawner) {
                 let prev_lines = tetris_game.lines();
                 let prev_over = tetris_game.is_game_over();
                 let input = AppInput {
-                    touch: None,
+                    touch: live_touch,
                     swipe: swipe_event,
                     tap: tap_event,
                     accel,
                     dt_ms: dt_ms.max(1),
                 };
                 tetris_game.update(&input);
-                if tetris_game.stepped() || swipe_event.is_some() || tap_event {
+                if tetris_game.stepped() || tetris_game.did_action() || swipe_event.is_some() || tap_event {
                     tetris_game.render(&mut fb);
                     fb.flush_vsync_async(&mut display, &mut te_pin).await;
                     if tetris_game.is_game_over() && !prev_over {
                         audio_hw.play_sfx(&mut audio_codec, SoundEffect::GameOver, now);
                     } else if tetris_game.lines() > prev_lines {
                         audio_hw.play_sfx(&mut audio_codec, SoundEffect::ScorePoint, now);
-                    } else if tap_event || swipe_event.is_some() {
+                    } else if tetris_game.did_action() {
                         audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
                     }
                 }
@@ -1776,7 +1783,7 @@ async fn main(spawner: Spawner) {
                 if smarthome_app.take_dirty() {
                     smarthome_app.render(&mut fb);
                     fb.flush_vsync_async(&mut display, &mut te_pin).await;
-                } else if smarthome_app.is_animating() {
+                } else if smarthome_app.is_animating() || was_touching {
                     Timer::after(Duration::from_millis(8)).await;
                 }
                 if boot_button.is_low() {

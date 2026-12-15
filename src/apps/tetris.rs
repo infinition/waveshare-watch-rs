@@ -48,6 +48,12 @@ pub struct TetrisGame {
     gyro_timer: u32,
     rng: u32,
     did_step: bool,
+    did_action: bool,
+    drag_active: bool,
+    drag_anchor_x: i32,
+    drag_anchor_y: i32,
+    drag_moved: bool,
+    drag_dropped: bool,
 }
 
 impl TetrisGame {
@@ -56,6 +62,12 @@ impl TetrisGame {
             grid: [[0; GW]; GH], piece: 0, rot: 0, px: 4, py: -1,
             score: 0, lines: 0, game_over: false,
             drop_timer: 0, gyro_timer: 0, rng: 77777, did_step: false,
+            did_action: false,
+            drag_active: false,
+            drag_anchor_x: 0,
+            drag_anchor_y: 0,
+            drag_moved: false,
+            drag_dropped: false,
         };
         g.spawn_piece();
         g
@@ -155,8 +167,24 @@ impl TetrisGame {
     }
 
     pub fn stepped(&self) -> bool { self.did_step }
+    pub fn did_action(&self) -> bool { self.did_action }
     pub fn lines(&self) -> u32 { self.lines }
     pub fn is_game_over(&self) -> bool { self.game_over }
+
+    /// Rotate piece with simple +/-1/+/-2 wall-kick so edge rotations always respond.
+    fn try_rotate(&mut self) -> bool {
+        let nr = (self.rot + 1) % 4;
+        for kick in [0i32, -1, 1, -2, 2] {
+            if !self.collides(self.px + kick, self.py, nr) {
+                self.px += kick;
+                self.rot = nr;
+                self.did_step = true;
+                self.did_action = true;
+                return true;
+            }
+        }
+        false
+    }
 }
 
 impl App for TetrisGame {
@@ -166,12 +194,17 @@ impl App for TetrisGame {
         self.grid = [[0; GW]; GH];
         self.score = 0; self.lines = 0; self.game_over = false;
         self.drop_timer = 0; self.gyro_timer = 0;
+        self.did_action = false;
+        self.drag_active = false;
+        self.drag_moved = false;
+        self.drag_dropped = false;
         self.spawn_piece();
         self.did_step = true; // Force initial render
     }
 
     fn update(&mut self, input: &AppInput) -> AppResult {
         self.did_step = false;
+        self.did_action = false;
 
         // Game over: tap to restart
         if self.game_over {
@@ -179,32 +212,78 @@ impl App for TetrisGame {
             return AppResult::Continue;
         }
 
-        // Swipe input
-        if let Some(swipe) = input.swipe {
-            match swipe {
-                SwipeDirection::Left => { self.try_move(-1); }
-                SwipeDirection::Right => { self.try_move(1); }
-                SwipeDirection::Down => {
+        // Instant live-drag touch controls:
+        // - Drag left/right every 26 px shifts piece 1 column immediately
+        // - Drag down >= 52 px hard-drops immediately
+        // - Quick tap (< 18 px move) rotates with wall-kick
+        if let Some(tp) = input.touch {
+            let x = tp.x as i32;
+            let y = tp.y as i32;
+            if !self.drag_active {
+                self.drag_active = true;
+                self.drag_anchor_x = x;
+                self.drag_anchor_y = y;
+                self.drag_moved = false;
+                self.drag_dropped = false;
+            } else if !self.drag_dropped {
+                let dx = x - self.drag_anchor_x;
+                let dy = y - self.drag_anchor_y;
+                if dx.abs() >= 26 && dx.abs() >= dy.abs() {
+                    let step = if dx > 0 { 1 } else { -1 };
+                    if self.try_move(step) {
+                        self.did_action = true;
+                    }
+                    self.drag_anchor_x = x;
+                    self.drag_anchor_y = y;
+                    self.drag_moved = true;
+                } else if dy >= 52 && dy > dx.abs() * 3 / 2 {
                     while !self.collides(self.px, self.py + 1, self.rot) { self.py += 1; }
                     self.lock_piece();
                     self.did_step = true;
+                    self.did_action = true;
+                    self.drag_moved = true;
+                    self.drag_dropped = true;
+                } else if dy <= -32 && dy.abs() > dx.abs() * 3 / 2 {
+                    self.try_rotate();
+                    self.drag_anchor_x = x;
+                    self.drag_anchor_y = y;
+                    self.drag_moved = true;
                 }
-                SwipeDirection::Tap | SwipeDirection::Up => {
-                    let nr = (self.rot + 1) % 4;
-                    if !self.collides(self.px, self.py, nr) {
-                        self.rot = nr; self.did_step = true;
+            }
+        } else {
+            if self.drag_active {
+                if !self.drag_moved {
+                    self.try_rotate();
+                }
+                self.drag_active = false;
+                self.drag_moved = false;
+                self.drag_dropped = false;
+            } else if let Some(swipe) = input.swipe {
+                match swipe {
+                    SwipeDirection::Left => { if self.try_move(-1) { self.did_action = true; } }
+                    SwipeDirection::Right => { if self.try_move(1) { self.did_action = true; } }
+                    SwipeDirection::Down => {
+                        while !self.collides(self.px, self.py + 1, self.rot) { self.py += 1; }
+                        self.lock_piece();
+                        self.did_step = true;
+                        self.did_action = true;
+                    }
+                    SwipeDirection::Tap | SwipeDirection::Up => {
+                        self.try_rotate();
                     }
                 }
             }
         }
 
-        // Gyroscope tilt: move piece left/right
-        let (_ax, ay, _) = input.accel;
-        self.gyro_timer += input.dt_ms;
-        if self.gyro_timer >= GYRO_MOVE_MS {
-            self.gyro_timer -= GYRO_MOVE_MS;
-            if ay < -GYRO_THRESHOLD { self.try_move(1); }  // tilt right = move right
-            else if ay > GYRO_THRESHOLD { self.try_move(-1); } // tilt left = move left
+        // Gyroscope tilt: only when finger is not actively dragging the piece
+        if !self.drag_active {
+            let (_ax, ay, _) = input.accel;
+            self.gyro_timer += input.dt_ms;
+            if self.gyro_timer >= GYRO_MOVE_MS {
+                self.gyro_timer -= GYRO_MOVE_MS;
+                if ay < -GYRO_THRESHOLD { self.try_move(1); }
+                else if ay > GYRO_THRESHOLD { self.try_move(-1); }
+            }
         }
 
         // Auto drop (speed increases with lines)
