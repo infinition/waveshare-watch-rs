@@ -633,8 +633,8 @@ async fn main(spawner: Spawner) {
                         }
                     }
                     AppState::Mp3Player => Duration::from_millis(250),
-                    AppState::Flappy | AppState::Maze => Duration::from_millis(16),
-                    AppState::Snake | AppState::Tetris => Duration::from_millis(33),
+                    AppState::Flappy | AppState::Maze | AppState::Snake => Duration::from_millis(16),
+                    AppState::Tetris => Duration::from_millis(24),
                     AppState::Game2048 => Duration::from_millis(250),
                 }
             };
@@ -1503,11 +1503,8 @@ async fn main(spawner: Spawner) {
 
             AppState::Snake => {
                 let prev_score = snake_game.score();
-                if swipe_event.is_some() {
-                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
-                }
                 let input = AppInput {
-                    touch: None,
+                    touch: live_touch,
                     swipe: swipe_event,
                     tap: tap_event,
                     accel,
@@ -1515,6 +1512,9 @@ async fn main(spawner: Spawner) {
                 };
                 match snake_game.update(&input) {
                     AppResult::Continue => {
+                        if snake_game.did_turn() {
+                            audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
+                        }
                         if snake_game.stepped() {
                             snake_game.render(&mut fb);
                             fb.flush_vsync_async(&mut display, &mut te_pin).await;

@@ -34,11 +34,17 @@ pub struct SnakeGame {
     len: usize,
     food: Point,
     dir: Direction,
-    next_dir: Direction,
+    turn_queue: [Direction; 2],
+    turn_len: usize,
     score: u32,
     time_accum: u32, // ms since last step
     rng_state: u32,
     did_step: bool,
+    did_turn: bool,
+    drag_active: bool,
+    drag_anchor_x: i32,
+    drag_anchor_y: i32,
+    drag_triggered: bool,
 }
 
 impl SnakeGame {
@@ -48,11 +54,17 @@ impl SnakeGame {
             len: 3,
             food: Point { x: 5, y: 5 },
             dir: Direction::Up,
-            next_dir: Direction::Up,
+            turn_queue: [Direction::Up; 2],
+            turn_len: 0,
             score: 0,
             time_accum: 0,
             rng_state: 12345,
             did_step: false,
+            did_turn: false,
+            drag_active: false,
+            drag_anchor_x: 0,
+            drag_anchor_y: 0,
+            drag_triggered: false,
         };
         game.setup();
         game
@@ -73,17 +85,45 @@ impl SnakeGame {
 
     pub fn score(&self) -> u32 { self.score }
     pub fn stepped(&self) -> bool { self.did_step }
+    pub fn did_turn(&self) -> bool { self.did_turn }
+
+    fn enqueue_dir(&mut self, cand: Direction) {
+        let ref_dir = if self.turn_len > 0 {
+            self.turn_queue[self.turn_len - 1]
+        } else {
+            self.dir
+        };
+        if cand == ref_dir {
+            return;
+        }
+        let is_opposite = matches!(
+            (ref_dir, cand),
+            (Direction::Up, Direction::Down)
+                | (Direction::Down, Direction::Up)
+                | (Direction::Left, Direction::Right)
+                | (Direction::Right, Direction::Left)
+        );
+        if is_opposite {
+            return;
+        }
+        if self.turn_len < 2 {
+            self.turn_queue[self.turn_len] = cand;
+            self.turn_len += 1;
+            self.did_turn = true;
+        } else {
+            self.turn_queue[1] = cand;
+            self.did_turn = true;
+        }
+    }
 
     fn handle_swipe(&mut self, dir: SwipeDirection) {
-        // Prevent accidental 180-degree instant reversal
-        let candidate = match dir {
-            SwipeDirection::Up if self.dir != Direction::Down => Direction::Up,
-            SwipeDirection::Down if self.dir != Direction::Up => Direction::Down,
-            SwipeDirection::Left if self.dir != Direction::Right => Direction::Left,
-            SwipeDirection::Right if self.dir != Direction::Left => Direction::Right,
-            _ => self.next_dir,
-        };
-        self.next_dir = candidate;
+        match dir {
+            SwipeDirection::Up => self.enqueue_dir(Direction::Up),
+            SwipeDirection::Down => self.enqueue_dir(Direction::Down),
+            SwipeDirection::Left => self.enqueue_dir(Direction::Left),
+            SwipeDirection::Right => self.enqueue_dir(Direction::Right),
+            _ => {}
+        }
     }
 }
 
@@ -96,16 +136,78 @@ impl App for SnakeGame {
         self.snake[1] = Point { x: GRID_W / 2, y: GRID_H / 2 + 1 };
         self.snake[2] = Point { x: GRID_W / 2, y: GRID_H / 2 + 2 };
         self.dir = Direction::Up;
-        self.next_dir = Direction::Up;
+        self.turn_len = 0;
         self.score = 0;
         self.time_accum = 0;
+        self.did_turn = false;
+        self.drag_active = false;
+        self.drag_triggered = false;
         self.spawn_food();
     }
 
     fn update(&mut self, input: &AppInput) -> AppResult {
-        // Handle swipe input
-        if let Some(swipe) = input.swipe {
-            self.handle_swipe(swipe);
+        self.did_turn = false;
+
+        // Instant live drag steering (triggers at 18 px without waiting for finger lift,
+        // and supports chained L-turns in one continuous gesture!)
+        if let Some(tp) = input.touch {
+            let x = tp.x as i32;
+            let y = tp.y as i32;
+            if !self.drag_active {
+                self.drag_active = true;
+                self.drag_anchor_x = x;
+                self.drag_anchor_y = y;
+                self.drag_triggered = false;
+            } else {
+                let dx = x - self.drag_anchor_x;
+                let dy = y - self.drag_anchor_y;
+                if dx.abs() >= 18 || dy.abs() >= 18 {
+                    let cand = if dx.abs() >= dy.abs() {
+                        if dx > 0 { Direction::Right } else { Direction::Left }
+                    } else if dy > 0 {
+                        Direction::Down
+                    } else {
+                        Direction::Up
+                    };
+                    self.enqueue_dir(cand);
+                    self.drag_anchor_x = x;
+                    self.drag_anchor_y = y;
+                    self.drag_triggered = true;
+                }
+            }
+        } else {
+            // Finger lifted: if a quick tap occurred without dragging, turn perpendicular
+            // toward the tapped side of the screen (intuitive fallback for taps)
+            if self.drag_active && !self.drag_triggered && input.tap {
+                let ref_dir = if self.turn_len > 0 {
+                    self.turn_queue[self.turn_len - 1]
+                } else {
+                    self.dir
+                };
+                match ref_dir {
+                    Direction::Up | Direction::Down => {
+                        if self.drag_anchor_x < 205 {
+                            self.enqueue_dir(Direction::Left);
+                        } else {
+                            self.enqueue_dir(Direction::Right);
+                        }
+                    }
+                    Direction::Left | Direction::Right => {
+                        if self.drag_anchor_y < 251 {
+                            self.enqueue_dir(Direction::Up);
+                        } else {
+                            self.enqueue_dir(Direction::Down);
+                        }
+                    }
+                    _ => {}
+                }
+            } else if !self.drag_triggered {
+                if let Some(swipe) = input.swipe {
+                    self.handle_swipe(swipe);
+                }
+            }
+            self.drag_active = false;
+            self.drag_triggered = false;
         }
 
         // Accumulate time
@@ -116,7 +218,11 @@ impl App for SnakeGame {
         if self.time_accum >= GAME_SPEED_MS {
             self.did_step = true;
             self.time_accum -= GAME_SPEED_MS;
-            self.dir = self.next_dir;
+            if self.turn_len > 0 {
+                self.dir = self.turn_queue[0];
+                self.turn_queue[0] = self.turn_queue[1];
+                self.turn_len -= 1;
+            }
 
             // Compute next head position
             let mut head = self.snake[0];

@@ -129,14 +129,12 @@ impl<I: I2c> Ft3168Touch<I> {
                     let abs_dx = dx.unsigned_abs();
                     let abs_dy = dy.unsigned_abs();
 
-                    let direction = if abs_dx < 26 && abs_dy < 26 {
+                    let direction = if abs_dx < 22 && abs_dy < 22 {
                         SwipeDirection::Tap
-                    } else if abs_dx > abs_dy * 3 / 2 {
+                    } else if abs_dx >= abs_dy {
                         if dx > 0 { SwipeDirection::Right } else { SwipeDirection::Left }
-                    } else if abs_dy > abs_dx * 3 / 2 {
-                        if dy > 0 { SwipeDirection::Down } else { SwipeDirection::Up }
                     } else {
-                        SwipeDirection::Tap
+                        if dy > 0 { SwipeDirection::Down } else { SwipeDirection::Up }
                     };
 
                     let event = SwipeEvent {
