@@ -148,6 +148,9 @@ impl<D: BlockDevice> BlockDevice for FlexibleSdDevice<D> {
     }
 
     fn write(&self, blocks: &[Block], start_block_idx: BlockIdx) -> Result<(), Self::Error> {
+        if self.virtual_mbr.is_some() && start_block_idx.0 == 0 {
+            return Ok(());
+        }
         if self.shift_by_one && start_block_idx.0 > 0 {
             return self.inner.write(blocks, BlockIdx(start_block_idx.0 - 1));
         }
@@ -215,6 +218,24 @@ where
 
         let mut tracks = Vec::new();
 
+        // Scan root directory first, then /MP3 subdirectory if present
+        let _ = volume_mgr.iterate_dir(root_dir, |entry| {
+            if !entry.attributes.is_directory() && is_mp3_ext(entry.name.extension()) {
+                let base = core::str::from_utf8(entry.name.base_name())
+                    .unwrap_or("TRACK")
+                    .trim();
+                let ext = core::str::from_utf8(entry.name.extension())
+                    .unwrap_or("MP3")
+                    .trim();
+                tracks.push(TrackEntry {
+                    display_name: format!("{}.{}", base, ext),
+                    short_name: entry.name.clone(),
+                    in_mp3_dir: false,
+                    size_bytes: entry.size,
+                });
+            }
+        });
+
         if let Some(dir) = mp3_dir {
             let _ = volume_mgr.iterate_dir(dir, |entry| {
                 if !entry.attributes.is_directory() && is_mp3_ext(entry.name.extension()) {
@@ -228,25 +249,6 @@ where
                         display_name: format!("{}.{}", base, ext),
                         short_name: entry.name.clone(),
                         in_mp3_dir: true,
-                        size_bytes: entry.size,
-                    });
-                }
-            });
-        }
-
-        if tracks.is_empty() {
-            let _ = volume_mgr.iterate_dir(root_dir, |entry| {
-                if !entry.attributes.is_directory() && is_mp3_ext(entry.name.extension()) {
-                    let base = core::str::from_utf8(entry.name.base_name())
-                        .unwrap_or("TRACK")
-                        .trim();
-                    let ext = core::str::from_utf8(entry.name.extension())
-                        .unwrap_or("MP3")
-                        .trim();
-                    tracks.push(TrackEntry {
-                        display_name: format!("{}.{}", base, ext),
-                        short_name: entry.name.clone(),
-                        in_mp3_dir: false,
                         size_bytes: entry.size,
                     });
                 }
