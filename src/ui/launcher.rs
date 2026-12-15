@@ -82,6 +82,14 @@ impl Launcher {
         (total - SCREEN_H).max(0) as f32
     }
 
+    pub fn stop_scroll(&mut self) {
+        self.vel_y = 0.0;
+        self.dragging = false;
+        self.pressed_idx = None;
+        self.moved_far = false;
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
+    }
+
     pub fn is_animating(&self) -> bool {
         let max_s = self.max_scroll();
         self.dragging

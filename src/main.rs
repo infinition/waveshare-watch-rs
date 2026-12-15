@@ -50,7 +50,7 @@ use crate::apps::{App, AppInput, AppResult, AppState};
 use crate::drivers::co5300::Co5300Display;
 use crate::drivers::framebuffer::Framebuffer;
 use crate::drivers::qspi_bus::QspiBus;
-use crate::peripherals::audio::Es8311;
+use crate::peripherals::audio::{Es8311, SoundEffect};
 use crate::peripherals::cpu_clock;
 use crate::peripherals::imu::{ImuPowerMode, Qmi8658Imu};
 use crate::peripherals::mp3_engine::{AudioHardware, Mp3DecoderSession, StreamBreak};
@@ -61,6 +61,7 @@ use crate::peripherals::rtc::{DateTime, Pcf85063aRtc};
 use crate::peripherals::sdcard::SdStorage;
 use crate::peripherals::touch::{Ft3168Touch, SwipeDirection, TouchPoint};
 use crate::peripherals::wifi::WifiState;
+use crate::ui::control_center::{self, ControlAction, ControlCenterState};
 use crate::ui::launcher::Launcher;
 use crate::ui::pages::{self, Page};
 use crate::ui::power_page;
@@ -337,6 +338,7 @@ async fn main(spawner: Spawner) {
     let mut user_cpu_mhz: u16 = 80;
     let mut active_cpu_mhz: u16 = 80;
     watchface.cpu_mhz = user_cpu_mhz;
+    mp3_player.set_volume_pct(audio_hw.master_volume);
 
     let mut last_touch_x: u16 = 0;
     let mut last_touch_y: u16 = 0;
@@ -348,6 +350,7 @@ async fn main(spawner: Spawner) {
     let mut batt_pct: u8 = 0;
     let mut batt_mv: u16 = 0;
     let mut charging = false;
+    let mut vbus_present = true;
 
     let mut wifi_state = WifiState::Disconnected;
     let mut ble_on = false;
@@ -356,8 +359,17 @@ async fn main(spawner: Spawner) {
     let mut page_dirty = true;
     let mut swiping = false;
     let mut swipe_dir: i32 = 0;
-    let mut swipe_start_x: i32 = 0;
+    let mut touch_start_x: i32 = 0;
+    let mut touch_start_y: i32 = 0;
     let mut swipe_last_offset: usize = 0;
+
+    // Pull-down iOS Control Center state
+    let mut cc_open = false;
+    let mut cc_dragging = false;
+    let mut cc_dirty = false;
+    let mut cc_last_reveal: usize = 0;
+    let mut cc_vol_touched = false;
+
     let mut flappy_tap_latched = false;
     let mut last_interaction = Instant::now();
     // 3=bright, 2=dim, 1=AOD, 0=off (hardware light sleep)
@@ -377,6 +389,7 @@ async fn main(spawner: Spawner) {
         batt_pct = b.percent;
         batt_mv = b.voltage_mv;
         charging = b.charging;
+        vbus_present = b.vbus_present;
         println!(
             "[BATT] present={} pct={}% vbat={}mV vbus={} chg={}",
             b.present, b.percent, b.voltage_mv, b.vbus_present, b.charging
@@ -398,6 +411,7 @@ async fn main(spawner: Spawner) {
     let mut next_rtc = Instant::now();
     let mut next_battery = Instant::now() + Duration::from_secs(60);
     let mut next_power_page = Instant::now();
+    let mut next_sensors_page = Instant::now();
     let mut last_frame = Instant::now();
 
     println!("=== Ready (80MHz idle, Radio OFF, Light Sleep armed) ===");
@@ -413,6 +427,9 @@ async fn main(spawner: Spawner) {
                     settings_app.set_wifi_state(st);
                     watchface.force_redraw();
                     page_dirty = true;
+                    if cc_open {
+                        cc_dirty = true;
+                    }
                 }
                 RadioEvt::NtpTime {
                     year,
@@ -430,6 +447,9 @@ async fn main(spawner: Spawner) {
                     watchface.update_date(day, month, year);
                     watchface.force_redraw();
                     page_dirty = true;
+                    if cc_open {
+                        cc_dirty = true;
+                    }
                     next_rtc = Instant::now() + Duration::from_secs(1);
                 }
                 RadioEvt::NtpStatus(msg) => {
@@ -444,6 +464,9 @@ async fn main(spawner: Spawner) {
                     power_stats.ble_on = on;
                     watchface.force_redraw();
                     page_dirty = true;
+                    if cc_open {
+                        cc_dirty = true;
+                    }
                 }
                 RadioEvt::RadioIdle(idle) => {
                     radio_idle = idle;
@@ -451,10 +474,11 @@ async fn main(spawner: Spawner) {
             }
         }
 
-        // === 2. Automatic DVFS (240 MHz for games/MP3/swipes, user freq on watchface) ===
+        // === 2. Automatic DVFS (240 MHz for games/MP3/swipes/drawer, user freq at idle) ===
         let mp3_playing =
             app_state == AppState::Mp3Player && mp3_player.state == PlayerState::Playing;
         let need_boost = swiping
+            || cc_dragging
             || mp3_playing
             || matches!(
                 app_state,
@@ -468,6 +492,9 @@ async fn main(spawner: Spawner) {
             power_stats.cpu_mhz = active_cpu_mhz;
         }
 
+        // Maintain warm SFX DMA cleanup and auto-shutdown after 1.2s of silence
+        audio_hw.tick_idle(&mut audio_codec, Instant::now());
+
         // === 3. Active MP3 Streaming Loop (Gapless Circular DMA) ===
         if mp3_playing && !touch_int.is_low() && !was_touching && !boot_button.is_low() && !pwr_button.is_high() {
             if let Some(sd) = sd_storage.as_mut() {
@@ -479,7 +506,7 @@ async fn main(spawner: Spawner) {
                     }
                 }
                 if sd.is_open() && mp3_player.state == PlayerState::Playing {
-                    let _ = audio_codec.set_volume(mp3_player.codec_volume_reg());
+                    audio_hw.set_master_volume(&mut audio_codec, mp3_player.volume_pct);
                     let brk = audio_hw.stream_mp3_until_event(
                         sd,
                         &mut mp3_session,
@@ -537,17 +564,21 @@ async fn main(spawner: Spawner) {
 
         let fast_vsync_mode = screen_state >= 2
             && (swiping
+                || cc_dragging
                 || matches!(app_state, AppState::Flappy | AppState::Maze)
                 || (app_state == AppState::Launcher && launcher.is_animating())
                 || (app_state == AppState::SmartHome && smarthome_app.is_animating()));
 
         if screen_state == 0
             && radio_idle
+            && !vbus_present
             && !mp3_playing
             && !touch_held
             && !boot_held
             && !pwr_held
         {
+            audio_hw.shutdown_warm(&mut audio_codec);
+            let _ = imu.set_mode(ImuPowerMode::Off);
             // True ESP32-S3 hardware light sleep (<2 mA SoC draw).
             // Wakes instantly on Touch INT (GPIO38), BOOT (GPIO0), PWR (GPIO10), or 30s timer.
             let _ = touch_int.wakeup_enable(true, WakeEvent::LowLevel);
@@ -563,25 +594,19 @@ async fn main(spawner: Spawner) {
             let _ = pwr_button.wakeup_enable(false, WakeEvent::HighLevel);
             active_cpu_mhz = cpu_clock::set_cpu_mhz(user_cpu_mhz);
         } else if fast_vsync_mode {
-            // Locked 60 Hz modes (Flappy, Maze, active page swipe, kinetic scroll) are paced
-            // directly by CO5300 TE VSync instead of adding a redundant 16 ms timer delay.
+            // Locked 60 Hz modes (Flappy, Maze, active page swipe, drawer drag, kinetic scroll)
+            // are paced directly by CO5300 TE VSync instead of adding a redundant timer delay.
         } else {
-            let tick = if touch_held || boot_held || pwr_held {
+            let mut tick = if touch_held || boot_held || pwr_held {
                 Duration::from_millis(14)
-            } else if screen_state == 0 {
+            } else if screen_state <= 1 {
                 Duration::from_secs(10)
-            } else if screen_state == 1 {
-                Duration::from_secs(10)
+            } else if cc_open {
+                Duration::from_secs(1)
             } else {
                 match app_state {
                     AppState::Watchface => match current_page {
-                        Page::Clock => {
-                            if watchface.gyro_enabled {
-                                Duration::from_millis(25)
-                            } else {
-                                Duration::from_secs(1)
-                            }
-                        }
+                        Page::Clock => Duration::from_secs(1),
                         Page::Sensors => Duration::from_millis(100),
                         Page::System => Duration::from_secs(2),
                         Page::Power => Duration::from_secs(1),
@@ -613,6 +638,12 @@ async fn main(spawner: Spawner) {
                     AppState::Game2048 => Duration::from_millis(250),
                 }
             };
+            // While an async SFX chunk is draining in GDMA, poll at 20 ms so it zeroes cleanly
+            if audio_hw.has_dirty_sfx() && tick > Duration::from_millis(20) {
+                tick = Duration::from_millis(20);
+            } else if audio_hw.is_sfx_warm() && tick > Duration::from_millis(300) {
+                tick = Duration::from_millis(300);
+            }
 
             let wake = select4(
                 Timer::after(tick),
@@ -633,7 +664,10 @@ async fn main(spawner: Spawner) {
         if pwr_now && !was_pwr_pressed {
             was_pwr_pressed = true;
             if screen_state >= 2 {
-                // Immediately put display to sleep
+                cc_open = false;
+                cc_dragging = false;
+                audio_hw.shutdown_warm(&mut audio_codec);
+                let _ = imu.set_mode(ImuPowerMode::Off);
                 display.set_brightness(0x00);
                 display.display_off();
                 screen_state = 0;
@@ -642,7 +676,6 @@ async fn main(spawner: Spawner) {
                 Timer::after(Duration::from_millis(200)).await;
                 continue;
             } else {
-                // Wake display immediately
                 if screen_state == 0 {
                     display.display_on();
                     Timer::after(Duration::from_millis(20)).await;
@@ -661,15 +694,12 @@ async fn main(spawner: Spawner) {
             was_pwr_pressed = false;
         }
 
-        // === 6. IMU Power Gating (AccelOnly saves ~1.5 mA vs Full Gyro) ===
-        let desired_imu_mode = if screen_state < 2 {
+        // === 6. Strict IMU Power Gating (NEVER runs on hidden pages or behind Control Center) ===
+        let desired_imu_mode = if screen_state < 2 || cc_open || cc_dragging || swiping {
             ImuPowerMode::Off
         } else if app_state == AppState::Watchface && current_page == Page::Sensors {
             ImuPowerMode::Full
-        } else if watchface.gyro_enabled
-            || app_state == AppState::Maze
-            || app_state == AppState::Tetris
-        {
+        } else if app_state == AppState::Maze || app_state == AppState::Tetris {
             ImuPowerMode::AccelOnly
         } else {
             ImuPowerMode::Off
@@ -679,30 +709,38 @@ async fn main(spawner: Spawner) {
 
         match desired_imu_mode {
             ImuPowerMode::Full => {
-                if let Ok(sample) = imu.read_all() {
-                    accel = (sample.accel.x, sample.accel.y, sample.accel.z);
-                    gyro_data = (
-                        (sample.gyro.x * 10.0) as i16,
-                        (sample.gyro.y * 10.0) as i16,
-                        (sample.gyro.z * 10.0) as i16,
-                    );
-                    imu_temp = (sample.temp_c * 10.0) as i16;
+                if now >= next_sensors_page {
+                    if let Ok(sample) = imu.read_all() {
+                        accel = (sample.accel.x, sample.accel.y, sample.accel.z);
+                        gyro_data = (
+                            (sample.gyro.x * 10.0) as i16,
+                            (sample.gyro.y * 10.0) as i16,
+                            (sample.gyro.z * 10.0) as i16,
+                        );
+                        imu_temp = (sample.temp_c * 10.0) as i16;
+                    }
                 }
             }
             ImuPowerMode::AccelOnly => {
                 if let Ok(a) = imu.read_accel() {
                     accel = (a.x, a.y, a.z);
-                    watchface.update_accel(a.x, a.y, a.z);
                 }
             }
             ImuPowerMode::Off => {}
         }
 
-        // === 7. RTC (1 Hz when interactive) & Battery (periodic) ===
-        if screen_state >= 2 && now >= next_rtc {
+        // === 7. RTC (only when Clock or Control Center is visible) & Battery ===
+        let rtc_visible = screen_state >= 2
+            && !swiping
+            && ((app_state == AppState::Watchface && current_page == Page::Clock) || cc_open);
+        if rtc_visible && now >= next_rtc {
+            let prev_min = watchface.minutes;
             if let Ok(dt) = rtc.get_time() {
                 watchface.update_time(dt.hours, dt.minutes, dt.seconds);
                 watchface.update_date(dt.day, dt.month, dt.year);
+                if cc_open && dt.minutes != prev_min {
+                    cc_dirty = true;
+                }
             }
             next_rtc = now + Duration::from_secs(1);
         }
@@ -713,7 +751,11 @@ async fn main(spawner: Spawner) {
                 batt_pct = b.percent;
                 batt_mv = b.voltage_mv;
                 charging = b.charging;
+                vbus_present = b.vbus_present;
                 watchface.update_battery(batt_present, batt_pct, batt_mv, charging);
+                if cc_open {
+                    cc_dirty = true;
+                }
             }
             next_battery = if screen_state == 0 {
                 now + Duration::from_secs(300)
@@ -739,107 +781,220 @@ async fn main(spawner: Spawner) {
                     if let Some(tp) = point {
                         last_touch_x = tp.x;
                         last_touch_y = tp.y;
-                        let on_slider = current_page == Page::Clock
-                            && WatchFace::brightness_from_tap(tp.x, tp.y).is_some();
-                        if !swiping && !on_slider {
-                            if swipe_start_x == 0 {
-                                swipe_start_x = tp.x as i32;
-                            } else {
-                                let dx = tp.x as i32 - swipe_start_x;
-                                if dx.unsigned_abs() > 24 {
-                                    swiping = true;
-                                    swipe_dir = if dx < 0 { -1 } else { 1 };
-                                    swipe_last_offset = 0;
-                                    if active_cpu_mhz != 240 {
-                                        active_cpu_mhz = cpu_clock::set_cpu_mhz(240);
+
+                        if cc_open {
+                            // Live 1:1 slider drag inside Control Center
+                            if !cc_dragging {
+                                if let Some(act) = control_center::slider_drag_action(tp.x, tp.y) {
+                                    match act {
+                                        ControlAction::SetVolume(pct) => {
+                                            if pct != audio_hw.master_volume {
+                                                audio_hw.set_master_volume(&mut audio_codec, pct);
+                                                mp3_player.set_volume_pct(pct);
+                                                watchface.muted = !audio_hw.sfx_enabled || pct == 0;
+                                                cc_vol_touched = true;
+                                                cc_dirty = true;
+                                            }
+                                        }
+                                        ControlAction::SetBrightness(bri) => {
+                                            if bri != watchface.brightness {
+                                                watchface.brightness = bri;
+                                                display.set_brightness(bri);
+                                                cc_dirty = true;
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    snap_current.copy_from_slice(fb.buffer());
-                                    let target = if swipe_dir < 0 {
-                                        current_page.next()
+                                } else {
+                                    if touch_start_y == 0 {
+                                        touch_start_x = tp.x as i32;
+                                        touch_start_y = tp.y as i32;
                                     } else {
-                                        current_page.prev()
-                                    };
-                                    fb.clear_color(target.color());
-                                    match target {
-                                        Page::Clock => {
-                                            watchface.force_redraw();
-                                            let _ = watchface.render(&mut fb);
-                                        }
-                                        Page::Sensors => {
-                                            let _ = pages::draw_sensors_page(
-                                                &mut fb,
-                                                (accel.0 * 100.0) as i16,
-                                                (accel.1 * 100.0) as i16,
-                                                (accel.2 * 100.0) as i16,
-                                                gyro_data.0,
-                                                gyro_data.1,
-                                                gyro_data.2,
-                                                imu_temp,
-                                            );
-                                        }
-                                        Page::System => {
-                                            let _ = pages::draw_system_page(
-                                                &mut fb,
-                                                user_cpu_mhz,
-                                                batt_present,
-                                                batt_mv,
-                                                batt_pct,
-                                                charging,
-                                                sd_mb,
-                                                mp3_count,
-                                            );
-                                        }
-                                        Page::Power => {
-                                            update_power_stats(
-                                                &mut power_stats,
-                                                user_cpu_mhz,
-                                                screen_state,
-                                                imu_powered,
-                                                wifi_state,
-                                                ble_on,
-                                                false,
-                                                false,
-                                                watchface.brightness,
-                                                batt_present,
-                                                batt_mv,
-                                                batt_pct,
-                                                charging,
-                                            );
-                                            let _ = power_page::draw_power_page(&mut fb, &power_stats);
+                                        let dy = tp.y as i32 - touch_start_y;
+                                        if dy < -24 {
+                                            // Start smooth 1:1 pull-up dismiss
+                                            cc_dragging = true;
+                                            cc_last_reveal = board::LCD_HEIGHT as usize;
+                                            if active_cpu_mhz != 240 {
+                                                active_cpu_mhz = cpu_clock::set_cpu_mhz(240);
+                                            }
+                                            snap_target.copy_from_slice(fb.buffer());
                                         }
                                     }
-                                    snap_target.copy_from_slice(fb.buffer());
                                 }
                             }
-                        }
-                        if swiping {
-                            let delta = (tp.x as i32 - swipe_start_x)
-                                .clamp(-(board::LCD_WIDTH as i32), board::LCD_WIDTH as i32);
-                            let offset = ((delta * swipe_dir).clamp(0, board::LCD_WIDTH as i32)
-                                as usize)
-                                & !1;
-                            swipe_last_offset = offset;
-                            fb.compose_horizontal_swipe(
-                                &snap_current,
-                                &snap_target,
-                                swipe_dir,
-                                offset,
-                            );
-                            fb.flush_vsync_async(&mut display, &mut te_pin).await;
+                            if cc_dragging {
+                                let h = board::LCD_HEIGHT as i32;
+                                let dy = (tp.y as i32 - touch_start_y).min(0);
+                                let rev = (h + dy).clamp(0, h) as usize;
+                                cc_last_reveal = rev;
+                                fb.compose_vertical_drawer(&snap_current, &snap_target, rev);
+                                fb.flush_vsync_async(&mut display, &mut te_pin).await;
+                            }
+                        } else {
+                            // Control Center closed: detect pull-down from top OR horizontal page swipe
+                            if !swiping && !cc_dragging {
+                                if touch_start_x == 0 && touch_start_y == 0 {
+                                    touch_start_x = tp.x as i32;
+                                    touch_start_y = tp.y as i32;
+                                } else {
+                                    let dx = tp.x as i32 - touch_start_x;
+                                    let dy = tp.y as i32 - touch_start_y;
+                                    if touch_start_y < 105 && dy > 20 && dy > dx.abs() {
+                                        // Start smooth 1:1 pull-down Control Center
+                                        cc_dragging = true;
+                                        cc_last_reveal = 0;
+                                        if active_cpu_mhz != 240 {
+                                            active_cpu_mhz = cpu_clock::set_cpu_mhz(240);
+                                        }
+                                        snap_current.copy_from_slice(fb.buffer());
+                                        let cc_st = ControlCenterState {
+                                            hours: watchface.hours,
+                                            minutes: watchface.minutes,
+                                            batt_present,
+                                            batt_pct,
+                                            charging,
+                                            wifi_on: wifi_state == WifiState::Connected,
+                                            wifi_connecting: wifi_state == WifiState::Connecting,
+                                            ble_on,
+                                            cpu_mhz: user_cpu_mhz,
+                                            sfx_enabled: audio_hw.sfx_enabled,
+                                            volume_pct: audio_hw.master_volume,
+                                            brightness: watchface.brightness,
+                                        };
+                                        let _ = control_center::render(&mut fb, &cc_st);
+                                        snap_target.copy_from_slice(fb.buffer());
+                                    } else if dx.unsigned_abs() > 24 && dx.abs() >= dy.abs() {
+                                        swiping = true;
+                                        swipe_dir = if dx < 0 { -1 } else { 1 };
+                                        swipe_last_offset = 0;
+                                        if active_cpu_mhz != 240 {
+                                            active_cpu_mhz = cpu_clock::set_cpu_mhz(240);
+                                        }
+                                        snap_current.copy_from_slice(fb.buffer());
+                                        let target = if swipe_dir < 0 {
+                                            current_page.next()
+                                        } else {
+                                            current_page.prev()
+                                        };
+                                        fb.clear_color(target.color());
+                                        match target {
+                                            Page::Clock => {
+                                                watchface.force_redraw();
+                                                let _ = watchface.render(&mut fb);
+                                            }
+                                            Page::Sensors => {
+                                                let _ = pages::draw_sensors_page(
+                                                    &mut fb,
+                                                    (accel.0 * 100.0) as i16,
+                                                    (accel.1 * 100.0) as i16,
+                                                    (accel.2 * 100.0) as i16,
+                                                    gyro_data.0,
+                                                    gyro_data.1,
+                                                    gyro_data.2,
+                                                    imu_temp,
+                                                );
+                                            }
+                                            Page::System => {
+                                                let _ = pages::draw_system_page(
+                                                    &mut fb,
+                                                    user_cpu_mhz,
+                                                    batt_present,
+                                                    batt_mv,
+                                                    batt_pct,
+                                                    charging,
+                                                    sd_mb,
+                                                    mp3_count,
+                                                );
+                                            }
+                                            Page::Power => {
+                                                update_power_stats(
+                                                    &mut power_stats,
+                                                    user_cpu_mhz,
+                                                    screen_state,
+                                                    imu_powered,
+                                                    wifi_state,
+                                                    ble_on,
+                                                    false,
+                                                    false,
+                                                    watchface.brightness,
+                                                    batt_present,
+                                                    batt_mv,
+                                                    batt_pct,
+                                                    charging,
+                                                );
+                                                let _ = power_page::draw_power_page(&mut fb, &power_stats);
+                                            }
+                                        }
+                                        snap_target.copy_from_slice(fb.buffer());
+                                    }
+                                }
+                            }
+                            if cc_dragging {
+                                let h = board::LCD_HEIGHT as usize;
+                                let rev = ((tp.y as i32 - touch_start_y + 36).clamp(0, h as i32)) as usize;
+                                cc_last_reveal = rev;
+                                fb.compose_vertical_drawer(&snap_current, &snap_target, rev);
+                                fb.flush_vsync_async(&mut display, &mut te_pin).await;
+                            } else if swiping {
+                                let delta = (tp.x as i32 - touch_start_x)
+                                    .clamp(-(board::LCD_WIDTH as i32), board::LCD_WIDTH as i32);
+                                let offset = ((delta * swipe_dir).clamp(0, board::LCD_WIDTH as i32)
+                                    as usize)
+                                    & !1;
+                                swipe_last_offset = offset;
+                                fb.compose_horizontal_swipe(
+                                    &snap_current,
+                                    &snap_target,
+                                    swipe_dir,
+                                    offset,
+                                );
+                                fb.flush_vsync_async(&mut display, &mut te_pin).await;
+                            }
                         }
                     }
+
                     if let Some(swipe) = event {
-                        swipe_start_x = 0;
-                        if swiping {
+                        touch_start_x = 0;
+                        touch_start_y = 0;
+
+                        if cc_dragging {
+                            cc_dragging = false;
+                            let h = board::LCD_HEIGHT as usize;
+                            let open_now = if cc_open {
+                                // Closing gesture: keep open only if barely moved and not flicked up
+                                cc_last_reveal > (h * 3) / 4 && swipe.direction != SwipeDirection::Up
+                            } else {
+                                // Opening gesture: open if pulled past 22% or flicked down
+                                cc_last_reveal >= h / 4 || swipe.direction == SwipeDirection::Down
+                            };
+                            let goal = if open_now { h } else { 0 };
+                            let mut anim = cc_last_reveal;
+                            while anim != goal {
+                                let rem = anim.abs_diff(goal);
+                                let step = (rem / 3).max(22).min(rem);
+                                anim = if open_now { anim + step } else { anim - step };
+                                fb.compose_vertical_drawer(&snap_current, &snap_target, anim);
+                                fb.flush_vsync_async(&mut display, &mut te_pin).await;
+                            }
+                            if open_now != cc_open {
+                                cc_open = open_now;
+                                audio_hw.play_sfx(&mut audio_codec, SoundEffect::PageSwipe, now);
+                            }
+                            if !cc_open {
+                                watchface.force_redraw();
+                                page_dirty = true;
+                            } else {
+                                cc_dirty = false;
+                            }
+                        } else if swiping {
                             swiping = false;
                             let w = board::LCD_WIDTH as usize;
-                            // Commit if dragged past 25% of width OR flicked in the swipe direction
                             let flick_ok = matches!(
                                 (&swipe.direction, swipe_dir),
                                 (SwipeDirection::Left, -1) | (SwipeDirection::Right, 1)
                             );
                             let commit = swipe_last_offset >= w / 4 || flick_ok;
-                            // Smooth Apple-Watch ease-out slide completion animation at 60 FPS VSync
                             let mut anim_off = swipe_last_offset;
                             let goal = if commit { w } else { 0 };
                             while anim_off != goal {
@@ -865,10 +1020,16 @@ async fn main(spawner: Spawner) {
                                     current_page.prev()
                                 };
                                 page_dirty = false;
+                                audio_hw.play_sfx(&mut audio_codec, SoundEffect::PageSwipe, now);
                             }
                         } else {
-                            swipe_event = Some(swipe.direction);
-                            tap_event = swipe.direction == SwipeDirection::Tap;
+                            if cc_vol_touched {
+                                cc_vol_touched = false;
+                                audio_hw.play_volume_preview(&mut audio_codec, now);
+                            } else {
+                                swipe_event = Some(swipe.direction);
+                                tap_event = swipe.direction == SwipeDirection::Tap;
+                            }
                         }
                     }
                 } else {
@@ -898,6 +1059,9 @@ async fn main(spawner: Spawner) {
                 if app_state == AppState::Watchface {
                     watchface.force_redraw();
                     page_dirty = true;
+                    if cc_open {
+                        cc_dirty = true;
+                    }
                 } else {
                     launcher.mark_dirty();
                     settings_app.mark_dirty();
@@ -909,10 +1073,16 @@ async fn main(spawner: Spawner) {
         let idle_secs = (now - last_interaction).as_secs();
         if !mp3_playing {
             if idle_secs >= 180 && screen_state > 0 {
+                cc_open = false;
+                cc_dragging = false;
+                audio_hw.shutdown_warm(&mut audio_codec);
                 display.set_brightness(0x00);
                 display.display_off();
                 screen_state = 0;
             } else if idle_secs >= 15 && screen_state > 1 {
+                cc_open = false;
+                cc_dragging = false;
+                audio_hw.shutdown_warm(&mut audio_codec);
                 if app_state == AppState::Watchface && current_page == Page::Clock {
                     display.set_brightness(0x18);
                     screen_state = 1;
@@ -959,98 +1129,201 @@ async fn main(spawner: Spawner) {
         // === 11. Active App State Machine ===
         match app_state {
             AppState::Watchface => {
-                if !swiping {
-                    if page_dirty {
-                        fb.clear_color(current_page.color());
-                        match current_page {
-                            Page::Clock => {
-                                watchface.force_redraw();
-                                let _ = watchface.render(&mut fb);
-                            }
-                            Page::Sensors => {
-                                let _ = pages::draw_sensors_page(
-                                    &mut fb,
-                                    (accel.0 * 100.0) as i16,
-                                    (accel.1 * 100.0) as i16,
-                                    (accel.2 * 100.0) as i16,
-                                    gyro_data.0,
-                                    gyro_data.1,
-                                    gyro_data.2,
-                                    imu_temp,
-                                );
-                            }
-                            Page::System => {
-                                let _ = pages::draw_system_page(
-                                    &mut fb,
-                                    user_cpu_mhz,
-                                    batt_present,
-                                    batt_mv,
-                                    batt_pct,
-                                    charging,
-                                    sd_mb,
-                                    mp3_count,
-                                );
-                            }
-                            Page::Power => {
-                                update_power_stats(
-                                    &mut power_stats,
-                                    user_cpu_mhz,
-                                    screen_state,
-                                    imu_powered,
-                                    wifi_state,
-                                    ble_on,
-                                    false,
-                                    false,
-                                    watchface.brightness,
-                                    batt_present,
-                                    batt_mv,
-                                    batt_pct,
-                                    charging,
-                                );
-                                let _ = power_page::draw_power_page(&mut fb, &power_stats);
-                                next_power_page = now + Duration::from_secs(1);
-                            }
-                        }
-                        page_dirty = false;
-                        fb.flush_vsync_async(&mut display, &mut te_pin).await;
-                    } else {
-                        match current_page {
-                            Page::Clock => {
-                                if watchface.needs_render() {
-                                    if let Ok(outcome) = watchface.render(&mut fb) {
-                                        if outcome.full_redraw {
-                                            fb.flush_vsync_async(&mut display, &mut te_pin).await;
-                                        } else {
-                                            // Partial dirty-rect flushes (10x-30x less QSPI traffic)
-                                            if let Some(r) = outcome.time_region {
-                                                fb.flush_region(&mut display, r.x, r.y, r.w, r.h);
-                                            }
-                                            if let Some(r) = outcome.battery_region {
-                                                fb.flush_region(&mut display, r.x, r.y, r.w, r.h);
-                                            }
-                                            if let Some(r) = outcome.gyro_region {
-                                                fb.flush_region(&mut display, r.x, r.y, r.w, r.h);
-                                            }
-                                        }
+                if cc_open {
+                    // Underlying pages are completely paused while Control Center is open.
+                    let mut should_close_cc = matches!(swipe_event, Some(SwipeDirection::Up));
+
+                    if tap_event {
+                        match control_center::tap_action(last_touch_x, last_touch_y) {
+                            ControlAction::ToggleWifi => {
+                                if (now - last_wifi_toggle).as_millis() >= 800 {
+                                    last_wifi_toggle = now;
+                                    if matches!(wifi_state, WifiState::Connected | WifiState::Connecting) {
+                                        let _ = RADIO_CMD.try_send(RadioCmd::DisconnectWifi);
+                                        audio_hw.play_sfx(&mut audio_codec, SoundEffect::ToggleOff, now);
+                                    } else if settings_app.wifi_config.has_ssid() {
+                                        let _ = RADIO_CMD.try_send(RadioCmd::ConnectWifi {
+                                            ssid: String::from(settings_app.wifi_config.ssid_str()),
+                                            pass: String::from(settings_app.wifi_config.password_str()),
+                                            tz_hours: settings_app.tz_offset_hours,
+                                        });
+                                        audio_hw.play_sfx(&mut audio_codec, SoundEffect::ToggleOn, now);
+                                    } else {
+                                        cc_open = false;
+                                        app_state = AppState::Settings;
+                                        settings_app.mark_dirty();
+                                        audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
                                     }
+                                    cc_dirty = true;
                                 }
                             }
-                            Page::Sensors => {
-                                fb.clear_color(current_page.color());
-                                let _ = pages::draw_sensors_page(
-                                    &mut fb,
-                                    (accel.0 * 100.0) as i16,
-                                    (accel.1 * 100.0) as i16,
-                                    (accel.2 * 100.0) as i16,
-                                    gyro_data.0,
-                                    gyro_data.1,
-                                    gyro_data.2,
-                                    imu_temp,
-                                );
-                                fb.flush(&mut display);
+                            ControlAction::ToggleBle => {
+                                if ble_on {
+                                    let _ = RADIO_CMD.try_send(RadioCmd::StopBle);
+                                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::ToggleOff, now);
+                                } else {
+                                    let _ = RADIO_CMD.try_send(RadioCmd::StartBle {
+                                        battery_pct: if batt_present { batt_pct } else { 100 },
+                                    });
+                                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::ToggleOn, now);
+                                }
+                                cc_dirty = true;
                             }
-                            Page::Power => {
-                                if now >= next_power_page {
+                            ControlAction::CycleCpu => {
+                                watchface.cycle_cpu();
+                                user_cpu_mhz = cpu_clock::set_cpu_mhz(watchface.cpu_mhz);
+                                active_cpu_mhz = user_cpu_mhz;
+                                watchface.cpu_mhz = user_cpu_mhz;
+                                power_stats.cpu_mhz = user_cpu_mhz;
+                                println!("[CPU] {} MHz", user_cpu_mhz);
+                                audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
+                                cc_dirty = true;
+                            }
+                            ControlAction::ToggleSfx => {
+                                if audio_hw.sfx_enabled && audio_hw.master_volume > 0 {
+                                    // Enable Silent Mode immediately
+                                    audio_hw.sfx_enabled = false;
+                                    audio_hw.shutdown_warm(&mut audio_codec);
+                                    watchface.muted = true;
+                                } else {
+                                    // Disable Silent Mode
+                                    audio_hw.sfx_enabled = true;
+                                    if audio_hw.master_volume == 0 {
+                                        audio_hw.set_master_volume(&mut audio_codec, 55);
+                                        mp3_player.set_volume_pct(55);
+                                    }
+                                    watchface.muted = false;
+                                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::ToggleOn, now);
+                                }
+                                watchface.force_redraw();
+                                cc_dirty = true;
+                            }
+                            ControlAction::SetVolume(pct) => {
+                                audio_hw.set_master_volume(&mut audio_codec, pct);
+                                mp3_player.set_volume_pct(pct);
+                                watchface.muted = !audio_hw.sfx_enabled || pct == 0;
+                                audio_hw.play_volume_preview(&mut audio_codec, now);
+                                cc_dirty = true;
+                            }
+                            ControlAction::SetBrightness(bri) => {
+                                watchface.brightness = bri;
+                                display.set_brightness(bri);
+                                cc_dirty = true;
+                            }
+                            ControlAction::NtpSync => {
+                                if wifi_state == WifiState::Connected {
+                                    let _ = RADIO_CMD.try_send(RadioCmd::SyncNtp {
+                                        tz_hours: settings_app.tz_offset_hours,
+                                    });
+                                } else if settings_app.wifi_config.has_ssid() {
+                                    let _ = RADIO_CMD.try_send(RadioCmd::ConnectWifi {
+                                        ssid: String::from(settings_app.wifi_config.ssid_str()),
+                                        pass: String::from(settings_app.wifi_config.password_str()),
+                                        tz_hours: settings_app.tz_offset_hours,
+                                    });
+                                }
+                                audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
+                                cc_dirty = true;
+                            }
+                            ControlAction::OpenSettings => {
+                                cc_open = false;
+                                app_state = AppState::Settings;
+                                settings_app.mark_dirty();
+                                audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
+                            }
+                            ControlAction::SleepNow => {
+                                cc_open = false;
+                                cc_dragging = false;
+                                audio_hw.shutdown_warm(&mut audio_codec);
+                                let _ = imu.set_mode(ImuPowerMode::Off);
+                                display.set_brightness(0x00);
+                                display.display_off();
+                                screen_state = 0;
+                                continue;
+                            }
+                            ControlAction::Close => {
+                                should_close_cc = true;
+                            }
+                            ControlAction::None => {}
+                        }
+                    }
+
+                    if boot_button.is_low() {
+                        should_close_cc = true;
+                        Timer::after(Duration::from_millis(160)).await;
+                    }
+
+                    if should_close_cc && cc_open {
+                        // Smooth 60 FPS slide-up close animation
+                        if active_cpu_mhz != 240 {
+                            active_cpu_mhz = cpu_clock::set_cpu_mhz(240);
+                        }
+                        snap_target.copy_from_slice(fb.buffer());
+                        let mut anim = board::LCD_HEIGHT as usize;
+                        while anim > 0 {
+                            let step = (anim / 3).max(26).min(anim);
+                            anim -= step;
+                            fb.compose_vertical_drawer(&snap_current, &snap_target, anim);
+                            fb.flush_vsync_async(&mut display, &mut te_pin).await;
+                        }
+                        cc_open = false;
+                        watchface.force_redraw();
+                        page_dirty = true;
+                        audio_hw.play_sfx(&mut audio_codec, SoundEffect::PageSwipe, now);
+                    } else if cc_open && cc_dirty && !cc_dragging {
+                        let cc_st = ControlCenterState {
+                            hours: watchface.hours,
+                            minutes: watchface.minutes,
+                            batt_present,
+                            batt_pct,
+                            charging,
+                            wifi_on: wifi_state == WifiState::Connected,
+                            wifi_connecting: wifi_state == WifiState::Connecting,
+                            ble_on,
+                            cpu_mhz: user_cpu_mhz,
+                            sfx_enabled: audio_hw.sfx_enabled,
+                            volume_pct: audio_hw.master_volume,
+                            brightness: watchface.brightness,
+                        };
+                        let _ = control_center::render(&mut fb, &cc_st);
+                        fb.flush_vsync_async(&mut display, &mut te_pin).await;
+                        cc_dirty = false;
+                    }
+                } else {
+                    if !swiping && !cc_dragging {
+                        if page_dirty {
+                            fb.clear_color(current_page.color());
+                            match current_page {
+                                Page::Clock => {
+                                    watchface.force_redraw();
+                                    let _ = watchface.render(&mut fb);
+                                }
+                                Page::Sensors => {
+                                    let _ = pages::draw_sensors_page(
+                                        &mut fb,
+                                        (accel.0 * 100.0) as i16,
+                                        (accel.1 * 100.0) as i16,
+                                        (accel.2 * 100.0) as i16,
+                                        gyro_data.0,
+                                        gyro_data.1,
+                                        gyro_data.2,
+                                        imu_temp,
+                                    );
+                                    next_sensors_page = now + Duration::from_millis(100);
+                                }
+                                Page::System => {
+                                    let _ = pages::draw_system_page(
+                                        &mut fb,
+                                        user_cpu_mhz,
+                                        batt_present,
+                                        batt_mv,
+                                        batt_pct,
+                                        charging,
+                                        sd_mb,
+                                        mp3_count,
+                                    );
+                                }
+                                Page::Power => {
                                     update_power_stats(
                                         &mut power_stats,
                                         user_cpu_mhz,
@@ -1067,92 +1340,107 @@ async fn main(spawner: Spawner) {
                                         charging,
                                     );
                                     let _ = power_page::draw_power_page(&mut fb, &power_stats);
-                                    fb.flush(&mut display);
                                     next_power_page = now + Duration::from_secs(1);
                                 }
                             }
-                            Page::System => {}
-                        }
-                    }
-                }
-
-                // Touch dispatch on Clock page
-                if current_page == Page::Clock {
-                    if let Some(bri) = WatchFace::brightness_from_tap(last_touch_x, last_touch_y) {
-                        if (int_low || tap_event) && bri != watchface.brightness {
-                            watchface.brightness = bri;
-                            display.set_brightness(bri);
-                            watchface.force_redraw();
-                            page_dirty = true;
-                        }
-                    } else if tap_event {
-                        if WatchFace::is_ble_zone(last_touch_x, last_touch_y) {
-                            if ble_on {
-                                let _ = RADIO_CMD.try_send(RadioCmd::StopBle);
-                            } else {
-                                let _ = RADIO_CMD.try_send(RadioCmd::StartBle {
-                                    battery_pct: if batt_present { batt_pct } else { 100 },
-                                });
-                            }
-                        } else if WatchFace::is_wifi_zone(last_touch_x, last_touch_y) {
-                            if (now - last_wifi_toggle).as_millis() >= 800 {
-                                last_wifi_toggle = now;
-                                if matches!(wifi_state, WifiState::Connected | WifiState::Connecting)
-                                {
-                                    let _ = RADIO_CMD.try_send(RadioCmd::DisconnectWifi);
-                                } else if settings_app.wifi_config.has_ssid() {
-                                    let _ = RADIO_CMD.try_send(RadioCmd::ConnectWifi {
-                                        ssid: String::from(settings_app.wifi_config.ssid_str()),
-                                        pass: String::from(settings_app.wifi_config.password_str()),
-                                        tz_hours: settings_app.tz_offset_hours,
-                                    });
-                                } else {
-                                    // Open Settings so user can type WiFi credentials on T9
-                                    app_state = AppState::Settings;
-                                    settings_app.mark_dirty();
+                            page_dirty = false;
+                            fb.flush_vsync_async(&mut display, &mut te_pin).await;
+                        } else {
+                            match current_page {
+                                Page::Clock => {
+                                    if watchface.needs_render() {
+                                        if let Ok(outcome) = watchface.render(&mut fb) {
+                                            if outcome.full_redraw {
+                                                fb.flush_vsync_async(&mut display, &mut te_pin).await;
+                                            } else {
+                                                // Partial dirty-rect flushes (10x-30x less QSPI traffic)
+                                                if let Some(r) = outcome.time_region {
+                                                    fb.flush_region(&mut display, r.x, r.y, r.w, r.h);
+                                                }
+                                                if let Some(r) = outcome.battery_region {
+                                                    fb.flush_region(&mut display, r.x, r.y, r.w, r.h);
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
+                                Page::Sensors => {
+                                    if now >= next_sensors_page {
+                                        fb.clear_color(current_page.color());
+                                        let _ = pages::draw_sensors_page(
+                                            &mut fb,
+                                            (accel.0 * 100.0) as i16,
+                                            (accel.1 * 100.0) as i16,
+                                            (accel.2 * 100.0) as i16,
+                                            gyro_data.0,
+                                            gyro_data.1,
+                                            gyro_data.2,
+                                            imu_temp,
+                                        );
+                                        fb.flush(&mut display);
+                                        next_sensors_page = now + Duration::from_millis(100);
+                                    }
+                                }
+                                Page::Power => {
+                                    if now >= next_power_page {
+                                        update_power_stats(
+                                            &mut power_stats,
+                                            user_cpu_mhz,
+                                            screen_state,
+                                            imu_powered,
+                                            wifi_state,
+                                            ble_on,
+                                            false,
+                                            false,
+                                            watchface.brightness,
+                                            batt_present,
+                                            batt_mv,
+                                            batt_pct,
+                                            charging,
+                                        );
+                                        let _ = power_page::draw_power_page(&mut fb, &power_stats);
+                                        fb.flush(&mut display);
+                                        next_power_page = now + Duration::from_secs(1);
+                                    }
+                                }
+                                Page::System => {}
                             }
-                        } else if WatchFace::is_cpu_zone(last_touch_x, last_touch_y) {
-                            watchface.cycle_cpu();
-                            user_cpu_mhz = cpu_clock::set_cpu_mhz(watchface.cpu_mhz);
-                            active_cpu_mhz = user_cpu_mhz;
-                            watchface.cpu_mhz = user_cpu_mhz;
-                            power_stats.cpu_mhz = user_cpu_mhz;
-                            println!("[CPU] {} MHz", user_cpu_mhz);
-                            page_dirty = true;
-                        } else if WatchFace::is_apps_zone(last_touch_x, last_touch_y) {
-                            app_state = AppState::Launcher;
-                            launcher.mark_dirty();
-                        } else if WatchFace::is_gyro_zone(last_touch_y) {
-                            let enabled = watchface.toggle_gyro();
-                            println!("[IMU] Gyro ball {}", if enabled { "ON" } else { "OFF" });
-                            page_dirty = true;
                         }
                     }
-                }
 
-                if current_page == Page::Power
-                    && tap_event
-                    && power_page::is_reboot_zone(last_touch_x, last_touch_y)
-                {
-                    println!("[SYS] Reboot requested");
-                    esp_hal::system::software_reset();
-                }
+                    // Minimalist Clock page tap (Apps pill)
+                    if current_page == Page::Clock && tap_event && WatchFace::is_apps_zone(last_touch_x, last_touch_y) {
+                        audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
+                        app_state = AppState::Launcher;
+                        launcher.mark_dirty();
+                    }
 
-                if matches!(swipe_event, Some(SwipeDirection::Up)) && current_page == Page::Clock {
-                    app_state = AppState::Launcher;
-                    launcher.mark_dirty();
-                }
-                if boot_button.is_low() {
-                    app_state = AppState::Launcher;
-                    launcher.mark_dirty();
-                    Timer::after(Duration::from_millis(200)).await;
+                    if current_page == Page::Power
+                        && tap_event
+                        && power_page::is_reboot_zone(last_touch_x, last_touch_y)
+                    {
+                        println!("[SYS] Reboot requested");
+                        esp_hal::system::software_reset();
+                    }
+
+                    if matches!(swipe_event, Some(SwipeDirection::Up)) && current_page == Page::Clock {
+                        audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
+                        app_state = AppState::Launcher;
+                        launcher.mark_dirty();
+                    }
+                    if boot_button.is_low() {
+                        audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
+                        app_state = AppState::Launcher;
+                        launcher.mark_dirty();
+                        Timer::after(Duration::from_millis(200)).await;
+                    }
                 }
             }
 
             AppState::Launcher => {
                 if let Some(new_state) = launcher.update(live_touch, dt_ms.max(1)) {
-                    launcher.reset_interaction();
+                    launcher.stop_scroll();
+                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
                     app_state = new_state;
                     match app_state {
                         AppState::Snake => {
@@ -1182,6 +1470,7 @@ async fn main(spawner: Spawner) {
                             fb.flush(&mut display);
                         }
                         AppState::Mp3Player => {
+                            mp3_player.set_volume_pct(audio_hw.master_volume);
                             mp3_player.mark_dirty();
                         }
                         AppState::SmartHome => {
@@ -1200,11 +1489,11 @@ async fn main(spawner: Spawner) {
                     launcher.render(&mut fb);
                     fb.flush_vsync_async(&mut display, &mut te_pin).await;
                 } else if launcher.is_animating() {
-                    // Finger held still during drag: yield briefly so we don't busy-spin
                     Timer::after(Duration::from_millis(8)).await;
                 }
                 if boot_button.is_low() {
-                    launcher.reset_interaction();
+                    launcher.stop_scroll();
+                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::PageSwipe, now);
                     app_state = AppState::Watchface;
                     watchface.force_redraw();
                     page_dirty = true;
@@ -1214,6 +1503,9 @@ async fn main(spawner: Spawner) {
 
             AppState::Snake => {
                 let prev_score = snake_game.score();
+                if swipe_event.is_some() {
+                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
+                }
                 let input = AppInput {
                     touch: None,
                     swipe: swipe_event,
@@ -1227,7 +1519,7 @@ async fn main(spawner: Spawner) {
                             snake_game.render(&mut fb);
                             fb.flush_vsync_async(&mut display, &mut te_pin).await;
                             if snake_game.score() > prev_score {
-                                audio_hw.play_beep(&mut audio_codec);
+                                audio_hw.play_sfx(&mut audio_codec, SoundEffect::ScorePoint, now);
                             }
                         }
                     }
@@ -1237,6 +1529,7 @@ async fn main(spawner: Spawner) {
                     }
                 }
                 if boot_button.is_low() {
+                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::PageSwipe, now);
                     app_state = AppState::Launcher;
                     launcher.mark_dirty();
                     Timer::after(Duration::from_millis(200)).await;
@@ -1244,6 +1537,8 @@ async fn main(spawner: Spawner) {
             }
 
             AppState::Game2048 => {
+                let prev_score = game_2048.score();
+                let prev_over = game_2048.is_game_over();
                 let input = AppInput {
                     touch: None,
                     swipe: swipe_event,
@@ -1255,8 +1550,16 @@ async fn main(spawner: Spawner) {
                 if swipe_event.is_some() || tap_event {
                     game_2048.render(&mut fb);
                     fb.flush_vsync_async(&mut display, &mut te_pin).await;
+                    if game_2048.is_game_over() && !prev_over {
+                        audio_hw.play_sfx(&mut audio_codec, SoundEffect::GameOver, now);
+                    } else if game_2048.score() > prev_score {
+                        audio_hw.play_sfx(&mut audio_codec, SoundEffect::ScorePoint, now);
+                    } else if game_2048.did_move() {
+                        audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
+                    }
                 }
                 if boot_button.is_low() {
+                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::PageSwipe, now);
                     app_state = AppState::Launcher;
                     launcher.mark_dirty();
                     Timer::after(Duration::from_millis(200)).await;
@@ -1264,6 +1567,8 @@ async fn main(spawner: Spawner) {
             }
 
             AppState::Tetris => {
+                let prev_lines = tetris_game.lines();
+                let prev_over = tetris_game.is_game_over();
                 let input = AppInput {
                     touch: None,
                     swipe: swipe_event,
@@ -1275,8 +1580,16 @@ async fn main(spawner: Spawner) {
                 if tetris_game.stepped() || swipe_event.is_some() || tap_event {
                     tetris_game.render(&mut fb);
                     fb.flush_vsync_async(&mut display, &mut te_pin).await;
+                    if tetris_game.is_game_over() && !prev_over {
+                        audio_hw.play_sfx(&mut audio_codec, SoundEffect::GameOver, now);
+                    } else if tetris_game.lines() > prev_lines {
+                        audio_hw.play_sfx(&mut audio_codec, SoundEffect::ScorePoint, now);
+                    } else if tap_event || swipe_event.is_some() {
+                        audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
+                    }
                 }
                 if boot_button.is_low() {
+                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::PageSwipe, now);
                     app_state = AppState::Launcher;
                     launcher.mark_dirty();
                     Timer::after(Duration::from_millis(200)).await;
@@ -1284,6 +1597,8 @@ async fn main(spawner: Spawner) {
             }
 
             AppState::Flappy => {
+                let prev_score = flappy_game.score();
+                let prev_over = flappy_game.is_game_over();
                 let touch_now = touch_int.is_low();
                 let latched = flappy_tap_latched || wake_touch_edge;
                 flappy_tap_latched = false;
@@ -1304,6 +1619,13 @@ async fn main(spawner: Spawner) {
                     dt_ms: dt_ms.max(1),
                 };
                 flappy_game.update(&input);
+                if flappy_game.is_game_over() && !prev_over {
+                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::GameOver, now);
+                } else if flappy_game.score() > prev_score {
+                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::ScorePoint, now);
+                } else if flappy_game.did_flap() {
+                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::FlappyFlap, now);
+                }
                 flappy_game.render(&mut fb);
 
                 // Wait for TE VSync at 60 Hz while latching any rapid tap falling edge
@@ -1334,6 +1656,7 @@ async fn main(spawner: Spawner) {
 
                 if boot_button.is_low() {
                     flappy_tap_latched = false;
+                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::PageSwipe, now);
                     app_state = AppState::Launcher;
                     launcher.mark_dirty();
                     Timer::after(Duration::from_millis(200)).await;
@@ -1341,6 +1664,7 @@ async fn main(spawner: Spawner) {
             }
 
             AppState::Maze => {
+                let prev_won = maze_game.is_won();
                 let input = AppInput {
                     touch: None,
                     swipe: swipe_event,
@@ -1349,9 +1673,13 @@ async fn main(spawner: Spawner) {
                     dt_ms: dt_ms.max(1),
                 };
                 maze_game.update(&input);
+                if maze_game.is_won() && !prev_won {
+                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::ScorePoint, now);
+                }
                 maze_game.render(&mut fb);
                 fb.flush_vsync_async(&mut display, &mut te_pin).await;
                 if boot_button.is_low() {
+                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::PageSwipe, now);
                     app_state = AppState::Launcher;
                     launcher.mark_dirty();
                     Timer::after(Duration::from_millis(200)).await;
@@ -1359,6 +1687,13 @@ async fn main(spawner: Spawner) {
             }
 
             AppState::Mp3Player => {
+                // Live 1:1 drag on the discreet volume bar in MP3 Player
+                if let Some(tp) = live_touch {
+                    if let Some(pct) = mp3_player.volume_from_touch(tp.x, tp.y) {
+                        audio_hw.set_master_volume(&mut audio_codec, pct);
+                        watchface.muted = !audio_hw.sfx_enabled || pct == 0;
+                    }
+                }
                 let action = mp3_player.handle_input(swipe_event, tap_event, last_touch_x, last_touch_y);
                 match action {
                     Mp3Action::TogglePlayPause => {
@@ -1370,6 +1705,7 @@ async fn main(spawner: Spawner) {
                             mp3_player.set_state(next);
                             if next == PlayerState::Paused {
                                 let _ = audio_codec.shutdown();
+                                audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
                             }
                         }
                     }
@@ -1384,6 +1720,7 @@ async fn main(spawner: Spawner) {
                                 }
                                 mp3_player.set_progress(0);
                                 mp3_session.reset();
+                                audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
                             }
                         }
                     }
@@ -1401,11 +1738,13 @@ async fn main(spawner: Spawner) {
                                 }
                                 mp3_player.set_progress(0);
                                 mp3_session.reset();
+                                audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
                             }
                         }
                     }
-                    Mp3Action::VolumeChanged(_) => {
-                        let _ = audio_codec.set_volume(mp3_player.codec_volume_reg());
+                    Mp3Action::VolumeChanged(pct) => {
+                        audio_hw.set_master_volume(&mut audio_codec, pct);
+                        watchface.muted = !audio_hw.sfx_enabled || pct == 0;
                     }
                     Mp3Action::None => {}
                 }
@@ -1421,6 +1760,7 @@ async fn main(spawner: Spawner) {
                         sd.close_track();
                     }
                     let _ = audio_codec.shutdown();
+                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::PageSwipe, now);
                     app_state = AppState::Launcher;
                     launcher.mark_dirty();
                     Timer::after(Duration::from_millis(200)).await;
@@ -1430,6 +1770,7 @@ async fn main(spawner: Spawner) {
             AppState::SmartHome => {
                 smarthome_app.update_touch(live_touch, dt_ms.max(1));
                 if let Some((idx, url, method)) = smarthome_app.take_pending_request() {
+                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
                     let _ = RADIO_CMD.try_send(RadioCmd::HttpRequest { idx, url, method });
                 }
                 if smarthome_app.take_dirty() {
@@ -1439,6 +1780,8 @@ async fn main(spawner: Spawner) {
                     Timer::after(Duration::from_millis(8)).await;
                 }
                 if boot_button.is_low() {
+                    smarthome_app.stop_scroll();
+                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::PageSwipe, now);
                     app_state = AppState::Launcher;
                     launcher.mark_dirty();
                     Timer::after(Duration::from_millis(200)).await;
@@ -1448,7 +1791,14 @@ async fn main(spawner: Spawner) {
             AppState::Settings => {
                 settings_app.update(dt_ms.max(1));
                 if tap_event {
-                    match settings_app.handle_tap(last_touch_x, last_touch_y) {
+                    let kb_visible = settings_app.keyboard.is_active();
+                    let act = settings_app.handle_tap(last_touch_x, last_touch_y);
+                    if kb_visible {
+                        audio_hw.play_sfx(&mut audio_codec, SoundEffect::KeyClick, now);
+                    } else {
+                        audio_hw.play_sfx(&mut audio_codec, SoundEffect::UiTick, now);
+                    }
+                    match act {
                         SettingsAction::ConnectWifi => {
                             if settings_app.wifi_config.has_ssid() {
                                 settings_app.set_wifi_state(WifiState::Connecting);
@@ -1483,6 +1833,7 @@ async fn main(spawner: Spawner) {
                 }
                 if boot_button.is_low() {
                     settings_app.keyboard.hide();
+                    audio_hw.play_sfx(&mut audio_codec, SoundEffect::PageSwipe, now);
                     app_state = AppState::Launcher;
                     launcher.mark_dirty();
                     Timer::after(Duration::from_millis(200)).await;

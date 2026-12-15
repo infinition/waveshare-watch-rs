@@ -155,6 +155,8 @@ impl TetrisGame {
     }
 
     pub fn stepped(&self) -> bool { self.did_step }
+    pub fn lines(&self) -> u32 { self.lines }
+    pub fn is_game_over(&self) -> bool { self.game_over }
 }
 
 impl App for TetrisGame {

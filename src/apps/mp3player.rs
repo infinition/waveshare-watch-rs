@@ -108,13 +108,38 @@ impl Mp3Player {
         }
     }
 
-    /// Map 0..=100% UI volume to ES8311 DAC register (0x00..=0xF0).
-    pub fn codec_volume_reg(&self) -> u8 {
-        if self.volume_pct == 0 {
-            0
-        } else {
-            (110u16 + (self.volume_pct as u16 * 130 / 100)).min(240) as u8
+    /// Update synced master volume (0..=100%).
+    pub fn set_volume_pct(&mut self, pct: u8) {
+        let clamped = pct.min(100);
+        if self.volume_pct != clamped {
+            self.volume_pct = clamped;
+            self.dirty = true;
         }
+    }
+
+    /// Map 0..=100% UI volume to ES8311 DAC register.
+    pub fn codec_volume_reg(&self) -> u8 {
+        crate::peripherals::audio::volume_pct_to_codec_reg(self.volume_pct)
+    }
+
+    /// Live drag or tap on the discreet MP3 volume slider bar.
+    pub fn volume_from_touch(&mut self, x: u16, y: u16) -> Option<u8> {
+        let xi = x as i32;
+        let yi = y as i32;
+        const SX: i32 = 54;
+        const SW: i32 = 302;
+        const SY: i32 = 396;
+        const SH: i32 = 36;
+        if yi >= SY - 10 && yi <= SY + SH + 10 && xi >= SX - 12 && xi <= SX + SW + 12 {
+            let rel = (xi - SX).clamp(0, SW) as u32;
+            let pct = ((rel * 100 + (SW as u32 / 2)) / SW as u32).min(100) as u8;
+            if pct != self.volume_pct {
+                self.volume_pct = pct;
+                self.dirty = true;
+            }
+            return Some(pct);
+        }
+        None
     }
 
     fn track_name_str(&self) -> &str {
@@ -153,17 +178,9 @@ impl Mp3Player {
             }
         }
 
-        // Volume row (y = 390..446): [VOL-] [VOL+]
-        if yi >= 386 && yi <= 452 {
-            if xi < 170 {
-                self.volume_pct = self.volume_pct.saturating_sub(10);
-                self.dirty = true;
-                return Mp3Action::VolumeChanged(self.volume_pct);
-            } else if xi > 240 {
-                self.volume_pct = (self.volume_pct + 10).min(100);
-                self.dirty = true;
-                return Mp3Action::VolumeChanged(self.volume_pct);
-            }
+        // Discreet volume slider bar (y = 396..432)
+        if let Some(pct) = self.volume_from_touch(x, y) {
+            return Mp3Action::VolumeChanged(pct);
         }
 
         // Tapping album disc also toggles play/pause
@@ -296,29 +313,34 @@ impl Mp3Player {
         let _ = Text::with_alignment(">>", EgPoint::new(336, btn_y + 36), white, Alignment::Center)
             .draw(d);
 
-        // Volume controls row (inset from rounded bottom corners)
-        let vol_y = 392;
+        // Discreet pill volume slider (inset from rounded bottom corners)
+        let sx = 54i32;
+        let sw = 302i32;
+        let sy = 396i32;
+        let sh = 36i32;
         let _ = RoundedRectangle::with_equal_corners(
-            Rectangle::new(EgPoint::new(56, vol_y), Size::new(92, 42)),
-            Size::new(10, 10),
+            Rectangle::new(EgPoint::new(sx, sy), Size::new(sw as u32, sh as u32)),
+            Size::new(14, 14),
         )
-        .into_styled(PrimitiveStyle::with_fill(Rgb565::new(5, 8, 8)))
+        .into_styled(PrimitiveStyle::with_fill(Rgb565::new(4, 9, 8)))
         .draw(d);
-        let _ = Text::with_alignment("VOL-", EgPoint::new(102, vol_y + 28), white, Alignment::Center)
+        let fill_w = ((self.volume_pct as i32 * sw) / 100).clamp(0, sw);
+        if fill_w >= 16 {
+            let _ = RoundedRectangle::with_equal_corners(
+                Rectangle::new(EgPoint::new(sx, sy), Size::new(fill_w as u32, sh as u32)),
+                Size::new(14, 14),
+            )
+            .into_styled(PrimitiveStyle::with_fill(Rgb565::new(8, 36, 22)))
             .draw(d);
-
+        }
         let mut vbuf = [0u8; 8];
-        let vstr = fmt_vol(&mut vbuf, self.volume_pct);
-        let _ = Text::with_alignment(vstr, EgPoint::new(W / 2, vol_y + 28), cyan, Alignment::Center)
-            .draw(d);
-
-        let _ = RoundedRectangle::with_equal_corners(
-            Rectangle::new(EgPoint::new(262, vol_y), Size::new(92, 42)),
-            Size::new(10, 10),
-        )
-        .into_styled(PrimitiveStyle::with_fill(Rgb565::new(5, 8, 8)))
-        .draw(d);
-        let _ = Text::with_alignment("VOL+", EgPoint::new(308, vol_y + 28), white, Alignment::Center)
+        let vstr = if self.volume_pct == 0 {
+            "MUTE"
+        } else {
+            fmt_vol(&mut vbuf, self.volume_pct)
+        };
+        let _ = Text::new("VOL", EgPoint::new(sx + 14, sy + 24), dim).draw(d);
+        let _ = Text::with_alignment(vstr, EgPoint::new(sx + sw - 14, sy + 24), white, Alignment::Right)
             .draw(d);
 
         // Footer SD status (centered above bottom bezel curve)

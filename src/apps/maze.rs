@@ -52,6 +52,8 @@ impl MazeGame {
         }
     }
 
+    pub fn is_won(&self) -> bool { self.won }
+
     fn find_cell(val: u8) -> (usize, usize) {
         for r in 0..ROWS { for c in 0..COLS {
             if MAZE[r][c] == val { return (c, r); }

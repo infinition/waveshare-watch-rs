@@ -180,6 +180,31 @@ impl Framebuffer {
         self.flush_region(display, x, y, w, h);
     }
 
+    /// Compose a smooth vertical pull-down drawer directly in PSRAM.
+    /// `reveal_y` in 0..=HEIGHT is how many top pixels of `drawer` are visible.
+    pub fn compose_vertical_drawer(&mut self, bg: &[u16], drawer: &[u16], reveal_y: usize) {
+        let reveal = reveal_y.min(HEIGHT);
+        if reveal > 0 {
+            let src_start = (HEIGHT - reveal) * WIDTH;
+            let dst_len = reveal * WIDTH;
+            self.buf[..dst_len].copy_from_slice(&drawer[src_start..src_start + dst_len]);
+        }
+        if reveal < HEIGHT {
+            let start = reveal * WIDTH;
+            self.buf[start..].copy_from_slice(&bg[start..]);
+            // Crisp 2px separator edge while sliding
+            if reveal > 2 {
+                let sep = color_to_be(Rgb565::new(8, 18, 12));
+                let row0 = (reveal - 1) * WIDTH;
+                let row1 = (reveal - 2) * WIDTH;
+                for x in 36..(WIDTH - 36) {
+                    self.buf[row0 + x] = sep;
+                    self.buf[row1 + x] = sep;
+                }
+            }
+        }
+    }
+
     pub fn buffer(&self) -> &[u16] {
         &self.buf
     }

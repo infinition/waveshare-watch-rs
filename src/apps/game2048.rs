@@ -34,6 +34,10 @@ impl Game2048 {
         g
     }
 
+    pub fn score(&self) -> u32 { self.score }
+    pub fn is_game_over(&self) -> bool { self.game_over }
+    pub fn did_move(&self) -> bool { self.moved }
+
     fn random(&mut self, max: u32) -> u32 {
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 17;

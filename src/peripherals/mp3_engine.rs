@@ -12,19 +12,23 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+use embassy_time::{Duration, Instant};
 use embedded_hal::delay::DelayNs;
 use embedded_hal::i2c::I2c;
 use embedded_hal::spi::SpiDevice;
 use esp_hal::delay::Delay;
 use esp_hal::dma::DmaDescriptor;
 use esp_hal::gpio::{Input, Output};
-use esp_hal::i2s::master::{Channels as I2sChannels, Config as I2sConfig, DataFormat, I2s};
+use esp_hal::i2s::master::{Channels as I2sChannels, Config as I2sConfig, DataFormat, I2s, I2sTx};
 use esp_hal::peripherals::{DMA, DMA_CH1, GPIO16, GPIO40, GPIO41, GPIO45, I2S0};
 use esp_hal::time::Rate;
+use esp_hal::Blocking;
 use esp_println::println;
 use nanomp3::{Channels, Decoder, MAX_SAMPLES_PER_FRAME};
 
-use crate::peripherals::audio::{fill_beep_buffer, Es8311};
+use crate::peripherals::audio::{
+    synthesize_sfx, volume_pct_to_codec_reg, Es8311, SoundEffect,
+};
 use crate::peripherals::sdcard::SdStorage;
 
 const MP3_READ_BUF_SIZE: usize = 16 * 1024;
@@ -137,6 +141,7 @@ struct DirectTxRing {
     cur: Option<u8>,
     pos: usize,
     last_eof: Option<u8>,
+    dirty_mask: u8,
 }
 
 impl DirectTxRing {
@@ -169,6 +174,7 @@ impl DirectTxRing {
             cur: None,
             pos: 0,
             last_eof: None,
+            dirty_mask: 0,
         }
     }
 
@@ -283,6 +289,47 @@ impl DirectTxRing {
         written
     }
 
+    /// Advance DMA EOF and immediately zero any completed SFX chunks so they never replay.
+    fn poll_and_clean(&mut self) {
+        self.poll();
+        while let Some(idx) = self.queue.pop() {
+            if (self.dirty_mask & (1 << idx)) != 0 {
+                unsafe {
+                    let base = self.geom.buf_ptr(idx as usize);
+                    core::slice::from_raw_parts_mut(base, CHUNK_BYTES).fill(0);
+                }
+                self.dirty_mask &= !(1 << idx);
+            }
+        }
+    }
+
+    /// Non-blocking low-latency write of a short SFX (<= 3 chunks = 96 ms @ 16 kHz)
+    /// into the chunks immediately ahead of the active DMA descriptor.
+    fn enqueue_sfx_async(&mut self, data: &[u8]) {
+        self.poll_and_clean();
+        let last = self.last_eof.unwrap_or(0) as usize;
+        // Hardware is currently playing `(last + 1) % RING_CHUNKS`, so write starting at `last + 2`
+        let start = (last + 2) % RING_CHUNKS;
+        let max_chunks = RING_CHUNKS - 1;
+        let mut off = 0usize;
+        for c in 0..max_chunks {
+            if off >= data.len() {
+                break;
+            }
+            let idx = (start + c) % RING_CHUNKS;
+            let n = (data.len() - off).min(CHUNK_BYTES);
+            unsafe {
+                let base = self.geom.buf_ptr(idx);
+                core::ptr::copy_nonoverlapping(data.as_ptr().add(off), base, n);
+                if n < CHUNK_BYTES {
+                    core::slice::from_raw_parts_mut(base.add(n), CHUNK_BYTES - n).fill(0);
+                }
+            }
+            self.dirty_mask |= 1 << idx;
+            off += n;
+        }
+    }
+
     /// Push `total_bytes` of silence (blocking until consumed by DMA).
     fn push_silence(&mut self, mut remaining: usize) {
         let zeros = [0u8; 256];
@@ -292,6 +339,12 @@ impl DirectTxRing {
             remaining -= n;
         }
     }
+}
+
+struct WarmSfxSession {
+    _tx: I2sTx<'static, Blocking>,
+    ring: DirectTxRing,
+    last_sfx: Instant,
 }
 
 /// Owns the raw I2S hardware pins so I2S0 can be created on demand at any sample rate
@@ -304,6 +357,9 @@ pub struct AudioHardware {
     pub ws: GPIO45<'static>,
     pub dout: GPIO40<'static>,
     pub pa_en: Output<'static>,
+    pub sfx_enabled: bool,
+    pub master_volume: u8, // 0..=100%
+    warm_sfx: Option<WarmSfxSession>,
 }
 
 impl AudioHardware {
@@ -324,7 +380,29 @@ impl AudioHardware {
             ws,
             dout,
             pa_en,
+            sfx_enabled: true,
+            master_volume: 65,
+            warm_sfx: None,
         }
+    }
+
+    /// Whether a warm SFX session is active (used to avoid blocking Light Sleep while audio plays).
+    pub fn is_sfx_warm(&self) -> bool {
+        self.warm_sfx.is_some()
+    }
+
+    /// Whether any SFX DMA chunks are still playing and need cleanup polling.
+    pub fn has_dirty_sfx(&self) -> bool {
+        self.warm_sfx
+            .as_ref()
+            .map_or(false, |s| s.ring.dirty_mask != 0)
+    }
+
+    /// Update master volume (0..=100%) and push live to ES8311 if currently warm.
+    pub fn set_master_volume<I: I2c>(&mut self, codec: &mut Es8311<I>, pct: u8) {
+        self.master_volume = pct.min(100);
+        let reg = volume_pct_to_codec_reg(self.master_volume);
+        let _ = codec.set_volume(reg);
     }
 
     // SAFETY: AudioHardware is the sole owner of I2S0/DMA_CH1 and requires &mut self,
@@ -339,50 +417,121 @@ impl AudioHardware {
         &mut *I2S_DMA_BUF.0.get()
     }
 
-    /// Play a short 80 ms 880 Hz beep, then immediately shut down codec and gate I2S MCLK.
-    pub fn play_beep<I: I2c>(&mut self, codec: &mut Es8311<I>) {
+    /// Immediately tear down any warm SFX session so I2S0/MCLK/ES8311/PA draw 0 mA.
+    pub fn shutdown_warm<I: I2c>(&mut self, codec: &mut Es8311<I>) {
+        if let Some(session) = self.warm_sfx.take() {
+            self.pa_en.set_low();
+            session.ring.stop_hardware();
+            drop(session); // Drops I2sTx -> gates I2S0 + MCLK off
+            let _ = codec.shutdown();
+        }
+    }
+
+    /// Poll active SFX DMA ring to clean played chunks, and auto-shutdown after 1.2s of silence.
+    pub fn tick_idle<I: I2c>(&mut self, codec: &mut Es8311<I>, now: Instant) {
+        let should_close = if let Some(session) = self.warm_sfx.as_mut() {
+            session.ring.poll_and_clean();
+            session.ring.dirty_mask == 0
+                && (now - session.last_sfx) >= Duration::from_millis(1200)
+        } else {
+            false
+        };
+        if should_close {
+            self.shutdown_warm(codec);
+        }
+    }
+
+    /// Ensure the 16 kHz SFX session is warm. Returns true if ready to play.
+    fn ensure_warm_sfx<I: I2c>(&mut self, codec: &mut Es8311<I>, now: Instant) -> bool {
+        if self.warm_sfx.is_some() {
+            return true;
+        }
         let delay = Delay::new();
         let desc = unsafe { self.descriptors_mut() };
         let dma_buf = unsafe { self.dma_buf_mut() };
         let mut ring = DirectTxRing::prepare(desc, dma_buf);
 
-        // 1) Configure I2S0 in standard Philips stereo 16-bit mode and start live clocks
+        // SAFETY: AudioHardware exclusively owns these peripherals and warm_sfx is None.
         let cfg = I2sConfig::new_tdm_philips()
             .with_sample_rate(Rate::from_hz(16000))
             .with_data_format(DataFormat::Data16Channel16)
             .with_channels(I2sChannels::STEREO);
-        let i2s = I2s::new(self.i2s0.reborrow(), self.dma_ch1.reborrow(), cfg)
-            .expect("I2S beep init failed")
-            .with_mclk(self.mclk.reborrow());
-        let tx = i2s
-            .i2s_tx
-            .with_bclk(self.bclk.reborrow())
-            .with_ws(self.ws.reborrow())
-            .with_dout(self.dout.reborrow())
-            .build(desc);
+        let i2s = unsafe {
+            I2s::new(
+                self.i2s0.clone_unchecked(),
+                self.dma_ch1.clone_unchecked(),
+                cfg,
+            )
+            .expect("I2S SFX init failed")
+            .with_mclk(self.mclk.clone_unchecked())
+        };
+        let tx = unsafe {
+            i2s.i2s_tx
+                .with_bclk(self.bclk.clone_unchecked())
+                .with_ws(self.ws.clone_unchecked())
+                .with_dout(self.dout.clone_unchecked())
+                .build(desc)
+        };
         ring.start_hardware();
 
-        // 2) Wake ES8311 while MCLK/BCLK/WS are live, then warm up PA while streaming silence
-        delay.delay_millis(15);
+        delay.delay_millis(10);
+        let _ = codec.set_volume(volume_pct_to_codec_reg(self.master_volume));
         if codec.wake_for_playback(16000).is_err() {
-            println!("[AUDIO] ES8311 wake I2C error");
+            println!("[AUDIO] ES8311 SFX wake I2C error");
         }
         self.pa_en.set_high();
-        delay.delay_millis(PA_WARMUP_MS);
+        delay.delay_millis(65);
+        ring.poll_and_clean();
 
-        // 3) Stream 80 ms beep + 40 ms trailing silence so the whole tone plays out
-        let mut beep_pcm = [0u8; 5120]; // 80 ms @ 16 kHz stereo 16-bit
-        let beep_len = fill_beep_buffer(&mut beep_pcm, 880, 16000, 80);
-        let mut written = 0usize;
-        while written < beep_len {
-            written += ring.push_bytes(&beep_pcm[written..beep_len]);
+        self.warm_sfx = Some(WarmSfxSession {
+            _tx: tx,
+            ring,
+            last_sfx: now,
+        });
+        true
+    }
+
+    /// Play a subtle UI/keyboard/game sound effect. Non-blocking when warm (<0.2 ms),
+    /// auto-shuts down I2S + ES8311 + PA after 1.2s of silence.
+    pub fn play_sfx<I: I2c>(&mut self, codec: &mut Es8311<I>, sfx: SoundEffect, now: Instant) {
+        if !self.sfx_enabled || self.master_volume == 0 {
+            return;
         }
-        ring.push_silence(CHUNK_BYTES * 2);
+        if !self.ensure_warm_sfx(codec, now) {
+            return;
+        }
+        let mut pcm = [0u8; 10240]; // up to 160 ms @ 16 kHz stereo 16-bit
+        let len = synthesize_sfx(&mut pcm, sfx);
+        if len == 0 {
+            return;
+        }
 
-        self.pa_en.set_low();
-        ring.stop_hardware();
-        drop(tx); // Gates I2S0 + MCLK off
-        let _ = codec.shutdown();
+        if let Some(session) = self.warm_sfx.as_mut() {
+            session.last_sfx = now;
+            if len <= CHUNK_BYTES * (RING_CHUNKS - 1) {
+                session.ring.enqueue_sfx_async(&pcm[..len]);
+            } else {
+                // Multi-note cadence (GameOver): stream synchronously and zero trailing chunks
+                session.ring.poll_and_clean();
+                let mut written = 0usize;
+                while written < len {
+                    written += session.ring.push_bytes(&pcm[written..len]);
+                }
+                session.ring.push_silence(CHUNK_BYTES * 2);
+                session.ring.dirty_mask = 0;
+            }
+        }
+    }
+
+    /// Force-play a soft volume preview tick even if `sfx_enabled` is off (unless volume == 0).
+    pub fn play_volume_preview<I: I2c>(&mut self, codec: &mut Es8311<I>, now: Instant) {
+        if self.master_volume == 0 {
+            return;
+        }
+        let prev = self.sfx_enabled;
+        self.sfx_enabled = true;
+        self.play_sfx(codec, SoundEffect::UiTick, now);
+        self.sfx_enabled = prev;
     }
 
     /// Continuously stream MP3 frames via direct circular I2S GDMA until user touches screen,
@@ -401,6 +550,8 @@ impl AudioHardware {
     where
         F: FnMut(u8, u32, u32),
     {
+        // Always close any 16 kHz warm SFX session before starting MP3 at track's native sample rate
+        self.shutdown_warm(codec);
         let first_len = match session.decode_next_frame(sd) {
             Some(n) => n,
             None => {

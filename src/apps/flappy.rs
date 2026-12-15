@@ -34,6 +34,7 @@ pub struct FlappyGame {
     rng: u32,
     was_touching: bool,
     jump_cooldown: u32,
+    did_flap: bool,
 }
 
 impl FlappyGame {
@@ -49,10 +50,15 @@ impl FlappyGame {
             rng: 99999,
             was_touching: false,
             jump_cooldown: 0,
+            did_flap: false,
         };
         g.init_pipes();
         g
     }
+
+    pub fn score(&self) -> u32 { self.score }
+    pub fn is_game_over(&self) -> bool { self.game_over }
+    pub fn did_flap(&self) -> bool { self.did_flap }
 
     fn random(&mut self, min: i32, max: i32) -> i32 {
         self.rng ^= self.rng << 13;
@@ -88,6 +94,7 @@ impl App for FlappyGame {
 
     fn update(&mut self, input: &AppInput) -> AppResult {
         let touching = input.touch.is_some();
+        self.did_flap = false;
         self.jump_cooldown = self.jump_cooldown.saturating_sub(input.dt_ms);
 
         if self.game_over {
@@ -103,6 +110,7 @@ impl App for FlappyGame {
         if fresh_tap && self.jump_cooldown == 0 {
             self.bird_vel = JUMP_VEL;
             self.jump_cooldown = 25;
+            self.did_flap = true;
         }
         self.was_touching = touching;
 

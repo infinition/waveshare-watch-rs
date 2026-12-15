@@ -146,25 +146,136 @@ impl<I: I2c> Es8311<I> {
     }
 }
 
-/// Fill a buffer with a smooth square wave beep (stereo 16-bit LE).
-pub fn fill_beep_buffer(buf: &mut [u8], freq_hz: u32, sample_rate: u32, duration_ms: u32) -> usize {
-    let total_samples = (sample_rate * duration_ms / 1000) as usize;
-    let period = if freq_hz > 0 { sample_rate / freq_hz } else { 1 };
-    let half = period / 2;
-    let amplitude: i16 = 8000;
-    let mut pos = 0;
-    for i in 0..total_samples {
-        if pos + 4 > buf.len() {
+/// Map 0..=100% UI master volume to ES8311 DAC register (0x00..=0xEC).
+pub fn volume_pct_to_codec_reg(pct: u8) -> u8 {
+    if pct == 0 {
+        0
+    } else {
+        (100u16 + (pct.min(100) as u16 * 136 / 100)).min(236) as u8
+    }
+}
+
+/// Subtle, non-harsh UI and game sound effects (soft sine + smooth envelopes).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SoundEffect {
+    UiTick,
+    KeyClick,
+    PageSwipe,
+    ToggleOn,
+    ToggleOff,
+    FlappyFlap,
+    ScorePoint,
+    GameOver,
+}
+
+// Quarter-wave sine table (65 entries, 0..=90 deg, scaled to 0..=32767)
+const SIN_QTR: [i16; 65] = [
+    0, 804, 1608, 2410, 3212, 4011, 4808, 5602,
+    6393, 7179, 7962, 8739, 9512, 10278, 11039, 11793,
+    12539, 13279, 14010, 14732, 15446, 16151, 16846, 17530,
+    18204, 18868, 19519, 20159, 20787, 21403, 22005, 22594,
+    23170, 23731, 24279, 24811, 25329, 25832, 26319, 26790,
+    27245, 27683, 28105, 28510, 28898, 29268, 29621, 29956,
+    30273, 30571, 30852, 31113, 31356, 31580, 31785, 31971,
+    32137, 32285, 32412, 32521, 32609, 32678, 32728, 32757,
+    32767,
+];
+
+/// Fast integer sine lookup. `phase` wraps 0..65536 (full 2*pi cycle).
+#[inline]
+fn fast_sin(phase: u16) -> i32 {
+    let idx = (phase >> 8) as usize; // 0..255
+    match idx {
+        0..=63 => SIN_QTR[idx] as i32,
+        64..=127 => SIN_QTR[128 - idx] as i32,
+        128..=191 => -(SIN_QTR[idx - 128] as i32),
+        _ => -(SIN_QTR[256 - idx] as i32),
+    }
+}
+
+/// Append a smooth sine tone (with optional linear pitch sweep and soft attack/decay envelope)
+/// as stereo 16-bit LE PCM at `sample_rate` Hz.
+fn append_tone(
+    buf: &mut [u8],
+    pos: &mut usize,
+    sample_rate: u32,
+    f_start: u32,
+    f_end: u32,
+    dur_ms: u32,
+    peak_amp: i32,
+) {
+    let n = ((sample_rate * dur_ms) / 1000).max(1) as usize;
+    let attack = (n / 8).max(12).min(n / 2);
+    let mut phase: u32 = 0;
+
+    for i in 0..n {
+        if *pos + 4 > buf.len() {
             break;
         }
-        let phase = (i as u32) % period;
-        let sample = if phase < half { amplitude } else { -amplitude };
-        let bytes = sample.to_le_bytes();
-        buf[pos] = bytes[0];
-        buf[pos + 1] = bytes[1];
-        buf[pos + 2] = bytes[0];
-        buf[pos + 3] = bytes[1];
-        pos += 4;
+        let freq = if f_end >= f_start {
+            f_start + ((f_end - f_start) * i as u32) / n as u32
+        } else {
+            f_start - ((f_start - f_end) * i as u32) / n as u32
+        };
+        let step = ((freq as u64) << 16) / (sample_rate as u64);
+        phase = phase.wrapping_add(step as u32);
+
+        // Smooth attack + quadratic decay envelope (zero click/pop at edges)
+        let env = if i < attack {
+            (i as i32 * 256) / attack as i32
+        } else {
+            let rem = (n - 1 - i) as i32;
+            let span = (n - attack).max(1) as i32;
+            let lin = (rem * 256) / span;
+            (lin * lin) >> 8
+        };
+
+        let s = fast_sin((phase & 0xFFFF) as u16);
+        let sample = ((s * peak_amp) >> 15) * env >> 8;
+        let clamped = sample.clamp(-24000, 24000) as i16;
+        let b = clamped.to_le_bytes();
+        buf[*pos] = b[0];
+        buf[*pos + 1] = b[1];
+        buf[*pos + 2] = b[0];
+        buf[*pos + 3] = b[1];
+        *pos += 4;
+    }
+}
+
+/// Synthesize a subtle sound effect into `buf` (stereo 16-bit LE at 16 kHz). Returns byte length.
+pub fn synthesize_sfx(buf: &mut [u8], sfx: SoundEffect) -> usize {
+    const SR: u32 = 16000;
+    let mut pos = 0usize;
+    match sfx {
+        SoundEffect::UiTick => {
+            append_tone(buf, &mut pos, SR, 1050, 760, 12, 3200);
+        }
+        SoundEffect::KeyClick => {
+            append_tone(buf, &mut pos, SR, 1380, 920, 9, 3000);
+        }
+        SoundEffect::PageSwipe => {
+            append_tone(buf, &mut pos, SR, 620, 460, 14, 2400);
+        }
+        SoundEffect::ToggleOn => {
+            append_tone(buf, &mut pos, SR, 660, 680, 26, 3600);
+            append_tone(buf, &mut pos, SR, 990, 1020, 32, 3800);
+        }
+        SoundEffect::ToggleOff => {
+            append_tone(buf, &mut pos, SR, 740, 720, 24, 3400);
+            append_tone(buf, &mut pos, SR, 520, 500, 28, 3000);
+        }
+        SoundEffect::FlappyFlap => {
+            append_tone(buf, &mut pos, SR, 420, 780, 24, 3400);
+        }
+        SoundEffect::ScorePoint => {
+            append_tone(buf, &mut pos, SR, 880, 900, 30, 4400);
+            append_tone(buf, &mut pos, SR, 1320, 1360, 42, 4600);
+        }
+        SoundEffect::GameOver => {
+            append_tone(buf, &mut pos, SR, 440, 420, 48, 4000);
+            append_tone(buf, &mut pos, SR, 349, 330, 48, 3800);
+            append_tone(buf, &mut pos, SR, 262, 230, 58, 3600);
+        }
     }
     pos
 }
