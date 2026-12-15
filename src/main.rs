@@ -132,8 +132,8 @@ fn update_power_stats(
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
-    // 160 KB internal SRAM heap (WiFi+BLE coex uses ~110 KB) + 8 MB PSRAM heap.
-    esp_alloc::heap_allocator!(size: 160 * 1024);
+    // 128 KB internal SRAM heap (leaves ~48 KB CPU0 stack for nanomp3's 16 KB frame scratch) + 8 MB PSRAM heap.
+    esp_alloc::heap_allocator!(size: 128 * 1024);
 
     // Boot at 80 MHz for low baseline power; DVFS boosts automatically to 240 MHz for games/MP3.
     let peripherals = esp_hal::init(
@@ -469,7 +469,7 @@ async fn main(spawner: Spawner) {
         }
 
         // === 3. Active MP3 Streaming Loop (Gapless Circular DMA) ===
-        if mp3_playing {
+        if mp3_playing && !touch_int.is_low() && !was_touching && !boot_button.is_low() && !pwr_button.is_low() {
             if let Some(sd) = sd_storage.as_mut() {
                 if !sd.is_open() {
                     mp3_session.reset();
@@ -499,7 +499,14 @@ async fn main(spawner: Spawner) {
                     );
                     if brk == StreamBreak::TrackEnded {
                         sd.close_track();
-                        if sd.track_count() > 0 {
+                        if let Some(err_msg) = mp3_session.format_error {
+                            mp3_player.sd_status = err_msg;
+                            mp3_player.set_state(PlayerState::Stopped);
+                            if screen_state >= 2 {
+                                mp3_player.render(&mut fb);
+                                fb.flush(&mut display);
+                            }
+                        } else if sd.track_count() > 0 {
                             mp3_player.track_index =
                                 (mp3_player.track_index + 1) % sd.track_count();
                             if let Some(name) = sd.track_name(mp3_player.track_index) {

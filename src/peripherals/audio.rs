@@ -64,11 +64,9 @@ impl<I: I2c> Es8311<I> {
         // Enable all clocks, MCLK from pin
         self.write_reg(0x01, 0x3F)?;
 
-        // For MCLK = 256 * Fs (16k, 22.05k, 24k, 32k, 44.1k, 48k):
-        // pre_div=1 for >= 32 kHz (11.2896 / 12.288 MHz), pre_div=2 for lower rates
-        let pre_div: u8 = if sample_rate >= 32000 { 1 } else { 2 };
-        let mut reg02 = self.read_reg(0x02).unwrap_or(0) & 0x07;
-        reg02 |= (pre_div - 1) << 5;
+        // For MCLK = 256 * Fs (16k, 22.05k, 24k, 32k, 44.1k, 48k), ES8311 datasheet
+        // specifies pre_div = 1 and pre_multi = 0 (1x) with LRCK_div = 256.
+        let reg02 = self.read_reg(0x02).unwrap_or(0) & 0x07;
         self.write_reg(0x02, reg02)?;
 
         // Single speed mode, OSR = 0x10
@@ -82,8 +80,7 @@ impl<I: I2c> Es8311<I> {
         self.write_reg(0x06, reg06)?;
 
         // LRCK divider = 256 (0x00FF)
-        let reg07 = self.read_reg(0x07).unwrap_or(0) & 0xC0;
-        self.write_reg(0x07, reg07)?;
+        self.write_reg(0x07, 0x00)?;
         self.write_reg(0x08, 0xFF)?;
 
         Ok(())
@@ -109,15 +106,27 @@ impl<I: I2c> Es8311<I> {
         self.write_reg(0x12, 0x20)   // DAC power down (bit 5 = PDN_DAC)
     }
 
-    /// Wake codec clocks, analog bias, DAC, and HP driver for playback.
-    pub fn unmute(&mut self) -> Result<(), I::Error> {
-        self.write_reg(0x00, 0x80)?; // CSM power on
-        self.write_reg(0x01, 0x3F)?; // Enable clocks
-        self.write_reg(0x0D, 0x01)?; // Power up analog bias
+    /// Full clean init + wake for a specific sample rate.
+    /// IMPORTANT: Call AFTER I2S MCLK is active on GPIO16 so ES8311 CSM locks cleanly.
+    pub fn wake_for_playback(&mut self, sample_rate: u32) -> Result<(), I::Error> {
+        self.write_reg(0x00, 0x1F)?; // Reset
+        self.write_reg(0x00, 0x00)?; // Clear reset
+        self.write_reg(0x00, 0x80)?; // Power-on CSM (requires active MCLK)
+        self.configure_clocks(sample_rate)?;
+        self.write_reg(0x09, 0x0C)?; // DAC SDP 16-bit I2S
+        self.write_reg(0x0A, 0x0C)?; // ADC SDP 16-bit I2S
+        self.write_reg(0x0D, 0x01)?; // Power up analog bias (VMID)
         self.write_reg(0x0E, 0x02)?; // Enable analog blocks
         self.write_reg(0x12, 0x00)?; // Power up DAC
-        self.write_reg(0x13, 0x10)?; // Enable HP drive
+        self.write_reg(0x13, 0x10)?; // Enable HP drive output
+        self.write_reg(0x1C, 0x6A)?; // ADC EQ bypass
+        self.write_reg(0x37, 0x08)?; // DAC EQ bypass
         self.write_reg(0x32, self.volume)
+    }
+
+    /// Wake codec clocks, analog bias, DAC, and HP driver using last sample rate.
+    pub fn unmute(&mut self) -> Result<(), I::Error> {
+        self.wake_for_playback(self.sample_rate)
     }
 
     /// Full shutdown: power down DAC, analog blocks, clocks, and CSM (~0 uA idle).
