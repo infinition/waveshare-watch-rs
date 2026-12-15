@@ -444,7 +444,7 @@ impl AudioHardware {
         }
         self.pa_en.set_high();
         for _ in 0..(PA_WARMUP_MS / 10) {
-            if touch_int.is_low() || boot_button.is_low() || pwr_button.is_low() {
+            if touch_int.is_low() || boot_button.is_low() || pwr_button.is_high() {
                 self.pa_en.set_low();
                 ring.stop_hardware();
                 drop(tx);
@@ -458,7 +458,7 @@ impl AudioHardware {
         // 3) Push the first decoded frame, then decode & stream continuously
         let mut first_written = 0usize;
         while first_written < first_len {
-            if touch_int.is_low() || boot_button.is_low() || pwr_button.is_low() {
+            if touch_int.is_low() || boot_button.is_low() || pwr_button.is_high() {
                 self.pa_en.set_low();
                 ring.stop_hardware();
                 drop(tx);
@@ -470,7 +470,7 @@ impl AudioHardware {
 
         let mut frames_since_ui: u32 = 0;
         let result = loop {
-            if touch_int.is_low() || boot_button.is_low() || pwr_button.is_low() {
+            if touch_int.is_low() || boot_button.is_low() || pwr_button.is_high() {
                 break StreamBreak::InputReady;
             }
 
@@ -480,12 +480,12 @@ impl AudioHardware {
 
             let mut written = 0usize;
             while written < frame_len {
-                if touch_int.is_low() || boot_button.is_low() || pwr_button.is_low() {
+                if touch_int.is_low() || boot_button.is_low() || pwr_button.is_high() {
                     break;
                 }
                 written += ring.push_bytes(&session.pcm_bytes[written..frame_len]);
             }
-            if touch_int.is_low() || boot_button.is_low() || pwr_button.is_low() {
+            if touch_int.is_low() || boot_button.is_low() || pwr_button.is_high() {
                 break StreamBreak::InputReady;
             }
             frames_since_ui += 1;

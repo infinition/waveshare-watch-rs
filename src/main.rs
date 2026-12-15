@@ -302,7 +302,7 @@ async fn main(spawner: Spawner) {
     );
     let mut pwr_button = Input::new(
         peripherals.GPIO10,
-        InputConfig::default().with_pull(Pull::Up),
+        InputConfig::default().with_pull(Pull::Down),
     );
 
     // === UI and App State ===
@@ -469,7 +469,7 @@ async fn main(spawner: Spawner) {
         }
 
         // === 3. Active MP3 Streaming Loop (Gapless Circular DMA) ===
-        if mp3_playing && !touch_int.is_low() && !was_touching && !boot_button.is_low() && !pwr_button.is_low() {
+        if mp3_playing && !touch_int.is_low() && !was_touching && !boot_button.is_low() && !pwr_button.is_high() {
             if let Some(sd) = sd_storage.as_mut() {
                 if !sd.is_open() {
                     mp3_session.reset();
@@ -532,7 +532,7 @@ async fn main(spawner: Spawner) {
         // === 4. Sleep / Wait Strategy (Hardware Light Sleep when Screen OFF & Radio Idle) ===
         let touch_held = touch_int.is_low();
         let boot_held = boot_button.is_low();
-        let pwr_held = pwr_button.is_low();
+        let pwr_held = pwr_button.is_high();
         let mut wake_touch_edge = false;
 
         let fast_vsync_mode = screen_state >= 2
@@ -552,7 +552,7 @@ async fn main(spawner: Spawner) {
             // Wakes instantly on Touch INT (GPIO38), BOOT (GPIO0), PWR (GPIO10), or 30s timer.
             let _ = touch_int.wakeup_enable(true, WakeEvent::LowLevel);
             let _ = boot_button.wakeup_enable(true, WakeEvent::LowLevel);
-            let _ = pwr_button.wakeup_enable(true, WakeEvent::LowLevel);
+            let _ = pwr_button.wakeup_enable(true, WakeEvent::HighLevel);
 
             let gpio_wake = GpioWakeupSource::new();
             let timer_wake = TimerWakeupSource::new(core::time::Duration::from_secs(30));
@@ -560,7 +560,7 @@ async fn main(spawner: Spawner) {
 
             let _ = touch_int.wakeup_enable(false, WakeEvent::LowLevel);
             let _ = boot_button.wakeup_enable(false, WakeEvent::LowLevel);
-            let _ = pwr_button.wakeup_enable(false, WakeEvent::LowLevel);
+            let _ = pwr_button.wakeup_enable(false, WakeEvent::HighLevel);
             active_cpu_mhz = cpu_clock::set_cpu_mhz(user_cpu_mhz);
         } else if fast_vsync_mode {
             // Locked 60 Hz modes (Flappy, Maze, active page swipe, kinetic scroll) are paced
@@ -618,7 +618,7 @@ async fn main(spawner: Spawner) {
                 Timer::after(tick),
                 touch_int.wait_for_falling_edge(),
                 boot_button.wait_for_falling_edge(),
-                pwr_button.wait_for_falling_edge(),
+                pwr_button.wait_for_rising_edge(),
             )
             .await;
             wake_touch_edge = matches!(wake, Either4::Second(()));
@@ -628,8 +628,8 @@ async fn main(spawner: Spawner) {
         let dt_ms = (now - last_frame).as_millis() as u32;
         last_frame = now;
 
-        // === 5. Power Button (GPIO10): instant screen sleep / wake toggle ===
-        let pwr_now = pwr_button.is_low();
+        // === 5. Power Button (GPIO10, active-high): instant screen sleep / wake toggle ===
+        let pwr_now = pwr_button.is_high();
         if pwr_now && !was_pwr_pressed {
             was_pwr_pressed = true;
             if screen_state >= 2 {
