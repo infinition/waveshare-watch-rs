@@ -40,8 +40,9 @@ Waveshare Wiki reference: https://www.waveshare.com/wiki/ESP32-S3-Touch-AMOLED-2
 
 Full pinout in [src/board.rs](src/board.rs).
 
-### Related boards and community ports
+### Related projects and community ports
 
+* **Multi-firmware `.bin` launcher + macOS companion:** [**infinition/omni**](https://github.com/infinition/omni) lets you run `waveshare-watch-rs` side-by-side with other ESP32-S3 `.bin` firmwares from the microSD card (6-slot 32 MB instant-boot cache, Obsidian `.md` vault reader, zero-USB reboot rollback) and pull new `waveshare-watch-rs` GitHub Releases to the watch in one click from **Omni Studio**.
 * **ESP32-S3-Touch-AMOLED-1.8:** community port maintained at [yuexiajiayan/waveshare-watch-rs-AMOLED-1.8](https://github.com/yuexiajiayan/waveshare-watch-rs-AMOLED-1.8)
 
 ---
@@ -174,6 +175,8 @@ espflash flash --port /dev/cu.usbmodem1101 --monitor target/xtensa-esp32s3-none-
 ```
 
 On Linux use `/dev/ttyACM0` or `/dev/ttyUSB0`; on Windows use `COMx`.
+
+> **No-compile multi-boot option:** Prebuilt `.bin` images are published on the [Releases](https://github.com/infinition/waveshare-watch-rs/releases) page and can be installed, updated in one click, and launched alongside other ESP32-S3 firmwares directly from the microSD card using [**Omni**](https://github.com/infinition/omni).
 
 ---
 
