@@ -52,7 +52,16 @@ Full pinout in [src/board.rs](src/board.rs).
 
 ### Related projects and community ports
 
-* **Multi-firmware `.bin` launcher + macOS companion:** [**infinition/omni**](https://github.com/infinition/omni) lets you run `waveshare-watch-rs` side-by-side with other ESP32-S3 `.bin` firmwares from the microSD card (6-slot 32 MB instant-boot cache, Obsidian `.md` vault reader, zero-USB reboot rollback) and pull new `waveshare-watch-rs` GitHub Releases to the watch in one click from **Omni Studio**.
+* **Multi-firmware `.bin` launcher + macOS/Web companion:** [**infinition/omni**](https://github.com/infinition/omni) lets you run `waveshare-watch-rs` side-by-side with other ESP32-S3 `.bin` firmwares from the microSD card (tiered 32 MB instant-boot cache up to 14 MB, Obsidian `.md` vault reader, zero-USB reboot rollback) and pull new `waveshare-watch-rs` GitHub Releases to the watch in one click from **Omni Studio**.
+
+<div align="center">
+<a href="https://github.com/infinition/omni"><img src="https://raw.githubusercontent.com/infinition/omni/main/docs/screenshots/esp_watch_solaris.png" alt="Omni Solaris watchface" width="145"></a>
+<a href="https://github.com/infinition/omni"><img src="https://raw.githubusercontent.com/infinition/omni/main/docs/screenshots/esp_app_deck.png" alt="Omni App Deck launching waveshare-watch-rs" width="145"></a>
+<a href="https://github.com/infinition/omni"><img src="https://raw.githubusercontent.com/infinition/omni/main/docs/screenshots/esp_obsidian_vault.png" alt="Omni Obsidian Vault reader" width="145"></a>
+<a href="https://github.com/infinition/omni"><img src="https://raw.githubusercontent.com/infinition/omni/main/docs/screenshots/omni_studio_apps.png" alt="Omni Studio for macOS" width="320"></a>
+</div>
+
+* **Local voice assistant ESP32-S3 companion:** [**infinition/orbis**](https://github.com/infinition/orbis) runs an animated voice assistant desk companion in Rust on the exact same Waveshare 2.06" board (launchable alongside `waveshare-watch-rs` via Omni).
 * **ESP32-S3-Touch-AMOLED-1.8:** community port maintained at [yuexiajiayan/waveshare-watch-rs-AMOLED-1.8](https://github.com/yuexiajiayan/waveshare-watch-rs-AMOLED-1.8)
 
 ---
